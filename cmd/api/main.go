@@ -1,0 +1,86 @@
+// Command api runs the ForgeFlow HTTP API server.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"forgeflow/internal/api"
+	"forgeflow/internal/config"
+	"forgeflow/internal/storage"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "api: fatal:", err)
+		os.Exit(1)
+	}
+}
+
+// run holds the real logic so that deferred cleanup (pool.Close) always runs;
+// os.Exit in main would skip defers.
+func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})).
+		With("service", "api")
+
+	// ctx is cancelled on SIGINT (Ctrl+C) or SIGTERM (docker stop / Kubernetes).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	connectCtx, cancel := context.WithTimeout(ctx, cfg.DBConnectTimeout)
+	pool, err := storage.Connect(connectCtx, cfg.DatabaseURL, cfg.DBMaxConns, log)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	srv := &http.Server{
+		Addr:    cfg.HTTPAddr,
+		Handler: api.NewHandler(pool, storage.NewJobStore(pool), log),
+		// Timeouts protect against slow or malicious clients holding
+		// connections (and goroutines) open forever.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Info("http server listening", "addr", cfg.HTTPAddr)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		// The listener died on its own (e.g. port already in use).
+		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+		log.Info("shutdown signal received, draining connections", "timeout", cfg.ShutdownTimeout.String())
+	}
+
+	// Graceful shutdown: stop accepting new connections and wait for
+	// in-flight requests to finish, but never longer than ShutdownTimeout.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http server: %w", err)
+	}
+	log.Info("api stopped cleanly")
+	return nil
+}

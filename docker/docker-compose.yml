@@ -1,0 +1,37 @@
+# ForgeFlow local development infrastructure.
+#
+# Phase 1 runs only PostgreSQL (the source of truth). Redis, Prometheus and
+# Grafana are added in the phases that introduce them (8 and 10), so that
+# nothing runs that the code does not use yet.
+#
+# Usage (from the repository root):
+#   docker compose -f docker/docker-compose.yml up -d
+#   docker compose -f docker/docker-compose.yml ps
+#   docker compose -f docker/docker-compose.yml down        # keep data
+#   docker compose -f docker/docker-compose.yml down -v     # wipe data
+
+name: forgeflow
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: forgeflow
+      POSTGRES_PASSWORD: forgeflow # development only; never reuse elsewhere
+      POSTGRES_DB: forgeflow
+    ports:
+      # Bound to localhost so the dev database is not exposed on your network.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # "healthy" only once Postgres accepts connections, not merely when the
+      # container process has started.
+      test: ["CMD-SHELL", "pg_isready -U forgeflow -d forgeflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  pgdata:

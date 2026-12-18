@@ -1,0 +1,20 @@
+# Build output
+/bin/
+
+# Local configuration (may contain secrets)
+config/forgeflow.env
+*.env
+!*.env.example
+
+# Test / profiling artefacts
+*.out
+*.test
+*.prof
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Master prompt
+master_prompt.md

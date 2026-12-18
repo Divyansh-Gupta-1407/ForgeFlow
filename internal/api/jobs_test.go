@@ -1,0 +1,248 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"forgeflow/internal/jobs"
+)
+
+// fakeStore is an in-memory JobStore. It mimics the real store's contract
+// (ErrNotFound, newest-first ordering, keyset cursor) so handler tests run in
+// microseconds without a database. The real SQL is covered by the storage
+// package's integration tests.
+type fakeStore struct {
+	mu   sync.Mutex
+	jobs map[uuid.UUID]jobs.Job
+	err  error // when set, every call fails with it
+}
+
+func newFakeStore() *fakeStore { return &fakeStore{jobs: map[uuid.UUID]jobs.Job{}} }
+
+func (f *fakeStore) Create(_ context.Context, j jobs.Job) (jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return jobs.Job{}, f.err
+	}
+	j.CreatedAt = time.Now().UTC()
+	j.UpdatedAt = j.CreatedAt
+	f.jobs[j.ID] = j
+	return j, nil
+}
+
+func (f *fakeStore) Get(_ context.Context, id uuid.UUID) (jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return jobs.Job{}, f.err
+	}
+	j, ok := f.jobs[id]
+	if !ok {
+		return jobs.Job{}, jobs.ErrNotFound
+	}
+	return j, nil
+}
+
+func (f *fakeStore) List(_ context.Context, flt jobs.ListFilter) ([]jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []jobs.Job
+	for _, j := range f.jobs {
+		if flt.Status != "" && j.Status != flt.Status {
+			continue
+		}
+		if flt.Before != uuid.Nil && strings.Compare(j.ID.String(), flt.Before.String()) >= 0 {
+			continue
+		}
+		out = append(out, j)
+	}
+	slices.SortFunc(out, func(a, b jobs.Job) int { return strings.Compare(b.ID.String(), a.ID.String()) })
+	if len(out) > flt.Limit {
+		out = out[:flt.Limit]
+	}
+	return out, nil
+}
+
+func do(h http.Handler, method, target, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
+	return rec
+}
+
+func errorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var b errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+		t.Fatalf("error body is not JSON: %q", rec.Body.String())
+	}
+	return b.Error.Code
+}
+
+func TestSubmitJob(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+
+	rec := do(h, "POST", "/jobs", `{"type":"email.send","payload":{"to":"a@b.c"}}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	var got jobs.Job
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != jobs.StatusPending || got.Type != "email.send" || got.ID == uuid.Nil {
+		t.Errorf("response job = %+v", got)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/jobs/"+got.ID.String() {
+		t.Errorf("Location = %q", loc)
+	}
+	if _, ok := store.jobs[got.ID]; !ok {
+		t.Error("job was not persisted")
+	}
+}
+
+func TestSubmitJobRejects(t *testing.T) {
+	big := `{"type":"noop","payload":{"a":"` + strings.Repeat("x", maxRequestBytes) + `"}}`
+	tests := []struct {
+		name, body string
+		wantStatus int
+		wantCode   string
+	}{
+		{"malformed json", `{"type":`, 400, "invalid_json"},
+		{"empty body", ``, 400, "invalid_json"},
+		{"unknown field", `{"type":"noop","payloads":{}}`, 400, "invalid_json"},
+		{"two objects", `{"type":"noop"}{"type":"noop"}`, 400, "invalid_json"},
+		{"type wrong json type", `{"type":5}`, 400, "invalid_json"},
+		{"missing type", `{"payload":{}}`, 422, "validation_failed"},
+		{"bad type format", `{"type":"Send Email"}`, 422, "validation_failed"},
+		{"payload not object", `{"type":"noop","payload":[1]}`, 422, "validation_failed"},
+		{"body too large", big, 413, "body_too_large"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newFakeStore()
+			rec := do(NewHandler(fakePinger{}, store, quiet), "POST", "/jobs", tt.body)
+			if rec.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d (body %s)", rec.Code, tt.wantStatus, rec.Body)
+			}
+			if code := errorCode(t, rec); code != tt.wantCode {
+				t.Errorf("code = %q, want %q", code, tt.wantCode)
+			}
+			if len(store.jobs) != 0 {
+				t.Error("rejected request must not persist a job")
+			}
+		})
+	}
+}
+
+// A database failure must become a generic 500: the client should not learn
+// table names, hostnames or SQL from our error messages.
+func TestStoreErrorsAreNotLeaked(t *testing.T) {
+	store := newFakeStore()
+	store.err = errors.New(`pq: relation "jobs" does not exist at db.internal:5432`)
+	h := NewHandler(fakePinger{}, store, quiet)
+
+	for _, req := range [][2]string{
+		{"POST", "/jobs"}, {"GET", "/jobs/" + uuid.Must(uuid.NewV7()).String()}, {"GET", "/jobs"},
+	} {
+		rec := do(h, req[0], req[1], `{"type":"noop"}`)
+		if rec.Code != 500 {
+			t.Errorf("%s %s: status = %d, want 500", req[0], req[1], rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "relation") || strings.Contains(rec.Body.String(), "db.internal") {
+			t.Errorf("%s %s leaked internals: %s", req[0], req[1], rec.Body)
+		}
+	}
+}
+
+func TestGetJob(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+	j, _ := jobs.New("noop", nil)
+	_, _ = store.Create(context.Background(), j)
+
+	if rec := do(h, "GET", "/jobs/"+j.ID.String(), ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), j.ID.String()) {
+		t.Errorf("existing job: status %d body %s", rec.Code, rec.Body)
+	}
+	if rec := do(h, "GET", "/jobs/"+uuid.Must(uuid.NewV7()).String(), ""); rec.Code != 404 || errorCode(t, rec) != "not_found" {
+		t.Errorf("missing job: status %d body %s", rec.Code, rec.Body)
+	}
+	if rec := do(h, "GET", "/jobs/not-a-uuid", ""); rec.Code != 400 || errorCode(t, rec) != "invalid_id" {
+		t.Errorf("bad id: status %d body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestListJobsPagination(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+	for range 5 {
+		j, _ := jobs.New("noop", nil)
+		_, _ = store.Create(context.Background(), j)
+	}
+
+	var all []uuid.UUID
+	target := "/jobs?limit=2"
+	for pages := 0; ; pages++ {
+		rec := do(h, "GET", target, "")
+		if rec.Code != 200 {
+			t.Fatalf("status %d body %s", rec.Code, rec.Body)
+		}
+		var resp listJobsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range resp.Jobs {
+			all = append(all, j.ID)
+		}
+		if resp.NextCursor == nil {
+			break
+		}
+		target = "/jobs?limit=2&before=" + resp.NextCursor.String()
+		if pages > 5 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if len(all) != 5 {
+		t.Fatalf("got %d jobs across pages, want 5", len(all))
+	}
+	if !slices.IsSortedFunc(all, func(a, b uuid.UUID) int { return strings.Compare(b.String(), a.String()) }) {
+		t.Error("jobs not newest first")
+	}
+}
+
+func TestListJobsEmptyIsArray(t *testing.T) {
+	rec := do(NewHandler(fakePinger{}, newFakeStore(), quiet), "GET", "/jobs", "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"jobs":[]`) || !strings.Contains(rec.Body.String(), `"next_cursor":null`) {
+		t.Errorf("status %d body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestListJobsRejectsBadParams(t *testing.T) {
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet)
+	for target, code := range map[string]string{
+		"/jobs?status=done":      "invalid_status",
+		"/jobs?limit=0":          "invalid_limit",
+		"/jobs?limit=101":        "invalid_limit",
+		"/jobs?limit=ten":        "invalid_limit",
+		"/jobs?before=yesterday": "invalid_cursor",
+	} {
+		rec := do(h, "GET", target, "")
+		if rec.Code != 400 || errorCode(t, rec) != code {
+			t.Errorf("%s: status %d body %s, want 400 %s", target, rec.Code, rec.Body, code)
+		}
+	}
+}

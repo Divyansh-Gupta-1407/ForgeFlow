@@ -1,0 +1,202 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"github.com/google/uuid"
+
+	"forgeflow/internal/jobs"
+)
+
+// JobStore is what the HTTP layer needs from persistence. It is declared here,
+// by the consumer, so tests can supply an in-memory fake and the API never
+// imports pgx. *storage.JobStore satisfies it.
+type JobStore interface {
+	Create(ctx context.Context, j jobs.Job) (jobs.Job, error)
+	Get(ctx context.Context, id uuid.UUID) (jobs.Job, error)
+	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, error)
+}
+
+const (
+	// maxRequestBytes bounds the whole request body. It is larger than
+	// jobs.MaxPayloadBytes so an oversized payload gets the precise
+	// "payload too large" validation error, while truly huge bodies are cut
+	// off before we buffer them in memory.
+	maxRequestBytes = jobs.MaxPayloadBytes + 4<<10
+
+	defaultListLimit = 20
+	maxListLimit     = 100
+)
+
+type jobHandlers struct {
+	store JobStore
+	log   *slog.Logger
+}
+
+type submitJobRequest struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// submit handles POST /jobs.
+//
+// It answers 202 Accepted (not 200/201): the job has been durably recorded
+// but not executed. The Location header tells the client where to poll.
+func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	dec := json.NewDecoder(r.Body)
+	// Reject unknown fields so a typo like "payloads" fails loudly instead of
+	// silently creating a job with an empty payload.
+	dec.DisallowUnknownFields()
+
+	var req submitJobRequest
+	if err := dec.Decode(&req); err != nil {
+		h.decodeError(w, err)
+		return
+	}
+	// Exactly one JSON value per request: `{...}{...}` is malformed.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON object")
+		return
+	}
+
+	job, err := jobs.New(req.Type, req.Payload)
+	if err != nil {
+		h.domainError(w, err)
+		return
+	}
+
+	created, err := h.store.Create(r.Context(), job)
+	if err != nil {
+		h.internalError(w, "create job", err)
+		return
+	}
+	h.log.Info("job accepted", "job_id", created.ID, "type", created.Type)
+
+	w.Header().Set("Location", "/jobs/"+created.ID.String())
+	writeJSON(w, http.StatusAccepted, created)
+}
+
+// get handles GET /jobs/{id}.
+func (h *jobHandlers) get(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "job id must be a UUID")
+		return
+	}
+	job, err := h.store.Get(r.Context(), id)
+	if err != nil {
+		h.domainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+type listJobsResponse struct {
+	Jobs []jobs.Job `json:"jobs"`
+	// NextCursor is passed back as ?before= to fetch the next page; null
+	// means this was the last page.
+	NextCursor *uuid.UUID `json:"next_cursor"`
+}
+
+// list handles GET /jobs?status=&limit=&before=.
+func (h *jobHandlers) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := jobs.ListFilter{Limit: defaultListLimit}
+
+	if s := q.Get("status"); s != "" {
+		f.Status = jobs.Status(s)
+		if !f.Status.Valid() {
+			writeError(w, http.StatusBadRequest, "invalid_status", "status must be one of pending, running, succeeded, failed")
+			return
+		}
+	}
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > maxListLimit {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 100")
+			return
+		}
+		f.Limit = n
+	}
+	if s := q.Get("before"); s != "" {
+		id, err := uuid.Parse(s)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "before must be a job id (UUID)")
+			return
+		}
+		f.Before = id
+	}
+
+	// Ask for one extra row: if it comes back, there is another page. This
+	// avoids a separate COUNT(*), which gets expensive on a large table.
+	want := f.Limit
+	f.Limit++
+	list, err := h.store.List(r.Context(), f)
+	if err != nil {
+		h.internalError(w, "list jobs", err)
+		return
+	}
+
+	resp := listJobsResponse{Jobs: list}
+	if len(list) > want {
+		resp.Jobs = list[:want]
+		next := resp.Jobs[want-1].ID
+		resp.NextCursor = &next
+	}
+	if resp.Jobs == nil {
+		resp.Jobs = []jobs.Job{} // serialise as [] rather than null
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *jobHandlers) decodeError(w http.ResponseWriter, err error) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body is too large")
+		return
+	}
+	// json errors are safe to show: they describe the client's input
+	// (e.g. `json: unknown field "payloads"`), not our internals.
+	writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+}
+
+func (h *jobHandlers) domainError(w http.ResponseWriter, err error) {
+	var ve *jobs.ValidationError
+	switch {
+	case errors.As(err, &ve):
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", ve.Error())
+	case errors.Is(err, jobs.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "job not found")
+	default:
+		h.internalError(w, "job operation", err)
+	}
+}
+
+// internalError logs the real cause but tells the client nothing specific:
+// database errors can reveal table names, constraint names or hostnames.
+func (h *jobHandlers) internalError(w http.ResponseWriter, op string, err error) {
+	h.log.Error(op+" failed", "err", err)
+	writeError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
+type errorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// writeError emits every error in one shape, so clients can branch on a
+// stable machine-readable code instead of parsing messages.
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	var b errorBody
+	b.Error.Code, b.Error.Message = code, msg
+	writeJSON(w, status, b)
+}

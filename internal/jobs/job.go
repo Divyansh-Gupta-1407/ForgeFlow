@@ -1,0 +1,108 @@
+// Package jobs defines the Job domain model: what a job is, which states it
+// can be in, and what makes a submission valid. It has no knowledge of HTTP
+// or SQL, so both the API and storage layers can depend on it without
+// depending on each other.
+package jobs
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Status is a job's lifecycle state.
+//
+//	pending ──claim──▶ running ──▶ succeeded
+//	                      └──────▶ failed
+//
+// Phase 2 only ever creates pending jobs. Transitions are implemented by the
+// execution engine (Phase 3); retries and dead-lettering (Phase 6) extend it.
+type Status string
+
+const (
+	StatusPending   Status = "pending"
+	StatusRunning   Status = "running"
+	StatusSucceeded Status = "succeeded"
+	StatusFailed    Status = "failed"
+)
+
+// Valid reports whether s is a known status.
+func (s Status) Valid() bool {
+	switch s {
+	case StatusPending, StatusRunning, StatusSucceeded, StatusFailed:
+		return true
+	}
+	return false
+}
+
+// Job is one unit of asynchronous work.
+type Job struct {
+	ID        uuid.UUID       `json:"id"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
+	Status    Status          `json:"status"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// MaxPayloadBytes caps a job's payload. Jobs should carry references (an
+// S3 key, a user id), not bulk data: every byte here is stored, indexed into
+// WAL, replicated and read by workers.
+const MaxPayloadBytes = 64 << 10 // 64 KiB
+
+// Lower-case, starts with a letter, dot/underscore/dash separators:
+// "email.send", "report_generate", "image-resize".
+var typePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+
+// ErrNotFound is returned by stores when a job id does not exist.
+var ErrNotFound = errors.New("job not found")
+
+// ValidationError describes why a submission was rejected. It names the
+// offending field so API clients can show precise feedback.
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string { return e.Field + ": " + e.Message }
+
+// New validates a submission and returns a pending Job with a fresh ID.
+// CreatedAt/UpdatedAt are left zero: the database clock is authoritative and
+// fills them on insert.
+func New(jobType string, payload json.RawMessage) (Job, error) {
+	if !typePattern.MatchString(jobType) {
+		return Job{}, &ValidationError{"type",
+			"must be 1-64 chars of a-z, 0-9, '.', '_', '-' and start with a letter"}
+	}
+
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {
+		payload = json.RawMessage(`{}`)
+	}
+	if len(payload) > MaxPayloadBytes {
+		return Job{}, &ValidationError{"payload", fmt.Sprintf("must be at most %d bytes", MaxPayloadBytes)}
+	}
+	// An object (not an array/string/number) leaves room for handlers to add
+	// fields later without breaking existing submissions.
+	if payload[0] != '{' || !json.Valid(payload) {
+		return Job{}, &ValidationError{"payload", "must be a JSON object"}
+	}
+
+	id, err := uuid.NewV7()
+	if err != nil {
+		return Job{}, fmt.Errorf("generate job id: %w", err)
+	}
+	return Job{ID: id, Type: jobType, Payload: payload, Status: StatusPending}, nil
+}
+
+// ListFilter selects a page of jobs, newest first.
+type ListFilter struct {
+	Status Status    // empty = any status
+	Before uuid.UUID // keyset cursor: only jobs with id < Before; uuid.Nil = from newest
+	Limit  int       // page size, must be > 0
+}

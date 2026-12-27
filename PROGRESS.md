@@ -11,7 +11,8 @@
 | 5. Worker Management & Lease System | ✅ Complete (2026-12-27) |
 | 6. Retry Mechanism & Dead Letter Queue | ✅ Complete (2026-12-27) |
 | 7. Idempotency & Execution Reliability | ✅ Complete (2026-12-27) |
-| 8. Redis Integration & Distributed Coordination | Not started; waiting for explicit go-ahead |
+| 8. Redis Integration & Distributed Coordination | ✅ Complete (2026-12-27) |
+| 9. DAG-Based Workflow Orchestration | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -19,11 +20,74 @@
 docker compose -f docker/docker-compose.yml up -d
 go run ./cmd/migrate
 FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable' \
+FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
 ```
-Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
-Test count at end of Phase 7: 70 unit + 41 PostgreSQL integration (111 total), plus `BenchmarkClaimDecision`:
+Without `FORGEFLOW_TEST_DATABASE_URL` / `FORGEFLOW_TEST_REDIS_URL`, the PostgreSQL / Redis integration tests are skipped.
+Test count at end of Phase 8: 79 unit + 41 PostgreSQL + 9 Redis integration (129 total), plus `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 8: Redis Integration & Distributed Coordination ✅
+
+### What Redis does, and what happens without it
+| Feature | Mechanism | Redis down → |
+|---|---|---|
+| Wake-ups | API/promoter/release `PUBLISH jobs:ready <type>`; each worker process wakes one idle slot | Workers poll (fallback poll kept); after resubscribing, a `*` wake-up covers missed messages |
+| Maintenance leader | `SET leader:maintenance <id> NX PX ttl`, renewed (Lua: only if still ours) every ttl/3; only the leader sweeps/promotes | `IsLeader` = true everywhere: every worker sweeps, exactly as in Phase 7 |
+| Rate limits per type | Token bucket per type, Lua script on Redis's clock; take tokens before claiming, refund unused ones | Fail-open: no limits (logged); downstream errors fall to Phase 6 retries |
+
+PostgreSQL remains the only source of truth; Redis runs with persistence disabled because nothing in it must survive a restart.
+
+### Evidence (real processes)
+| Measurement | Before (Phase 7) | With Redis |
+|---|---|---|
+| Pickup latency, idle system, 2 workers × 4 slots, 20 sparse jobs | p50 275 ms, p90 677 ms, max 1000 ms (poll ≤ 5 s) | **p50 2 ms, p90 4 ms, max 7 ms** (fallback poll 30 s) |
+| Idle DB load, 2 workers | 5.9 tx/s | 3.1 tx/s |
+| Idle DB load, 8 workers | 21.2 tx/s (~2.7 per worker; mostly everyone promoting/sweeping) | **6.6 tx/s** (~0.6 per extra worker) |
+
+| Scenario | Result |
+|---|---|
+| `kill -9` the leader (TTL 3 s) | another worker became leader **2.9 s** later |
+| Redis stopped | every worker logged "leadership unknown, every worker runs maintenance"; a `crash` job (budget 2) was recovered once and dead-lettered by sweeps from non-leaders; a new job still ran (polling) |
+| Redis started again | election resumed (one leader), all workers resubscribed, next job's pickup **3 ms** |
+| `sleep=5/s` limit, 60 jobs, 3 workers × 4 slots | **exactly 5 starts per second for 12 s**, spread 17/24/19 across workers; 10 unlimited `noop` jobs all ran within the first second |
+| Limiter under 16 concurrent clients, 20/s for 1.5 s | 50 granted = burst 20 + 1.5 s × 20: never over |
+| Mutations: elector renews any key / no `*` after resubscribe / no token refunds | each fails its test (5 leaders; resubscription never announced; limit starves). The refund test initially did **not** catch it — it never exercised refunds — and was fixed |
+| Bug found | go-redis logged plain-text lines to stderr, breaking JSON logs; routed through slog (debug) |
+
+### Acceptance criteria
+- [x] Redis in compose (no persistence), `FORGEFLOW_REDIS_URL` optional; unreachable Redis at startup is a warning, not a failure
+- [x] Wake-ups published only after commit (create, DLQ replay, release, promotion); one slot per process per wake-up
+- [x] Subscriber reconnects/resubscribes by itself and announces `*` after each (re)subscribe
+- [x] Leader election: exactly one leader under concurrent election; renewal keeps it; resign hands over at once; dead leader replaced after TTL; leader's local view expires from send time
+- [x] Fail-open everywhere when Redis is down, verified with real processes
+- [x] Fleet-wide token-bucket rate limits per type; never exceeded under concurrency; unused tokens refunded
+- [x] Logs stay one JSON object per line
+- [x] `go vet` and `go test -race` pass (129 tests)
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Client library | `github.com/redis/go-redis/v9` | Official Redis client; pooling, pub/sub with automatic resubscribe, Lua scripts via EVALSHA |
+| Wake-up transport | Redis pub/sub, not Postgres LISTEN/NOTIFY | Spec puts coordination in Redis; LISTEN needs a dedicated DB connection per process and NOTIFY adds work to every committing transaction |
+| Wake-ups as hints | fire-and-forget, fallback poll kept | Pub/sub drops messages while disconnected; correctness never depends on delivery |
+| Thundering herd | one wake token per message per process | N processes, not N × slots, race for each job; SKIP LOCKED makes losers cheap |
+| Leader lease safety | no fencing tokens | Two leaders at once is harmless (maintenance is idempotent, SKIP LOCKED). A correctness-critical leader would need fencing, as job attempts have |
+| Leadership when Redis is down | everyone acts (fail-open) | Maintenance from all (safe) beats maintenance from none |
+| Rate limit clock | Redis `TIME` in the script | Worker clocks may differ; same rule as using the DB clock for leases |
+| Rate limit order | take, claim, refund unused | Never exceeds the limit; cost: tokens briefly held by other slots |
+| Rate limit when Redis is down | fail-open | Stopping limited types entirely is worse for most workloads; downstream quota errors become retries |
+| Poll interval with Redis | explicit setting (env example: 30 s), default unchanged | No hidden coupling between settings |
+
+### Known limitations
+- Wake-ups reach every worker process: with many processes per job type, N claim queries race for each new job (cheap, not free).
+- Rate limits must be configured identically on every worker; the last caller's parameters shape the bucket.
+- Rate limits count starts, not concurrency: a limit of 5/s with 60 s jobs still allows 300 concurrent jobs.
+- During a Redis outage limits are not enforced.
+- Single Redis node; no Sentinel/Cluster configuration yet (Phase 12).
+- The API does not report Redis in `/readyz` (Redis is optional); it is visible in logs only (metrics in Phase 10).
 
 ---
 
@@ -150,7 +214,7 @@ Backoff after the n-th failure: `min(max, base·2^(n-1)) × uniform(0.5, 1)` (eq
 - One backoff policy per deployment; no per-type policy, `Retry-After` support or circuit breaker.
 - Replay is one job at a time; no bulk replay by type or error.
 - ~~Retries re-run side effects~~ — addressed in Phase 7 (`worker.Step` + `worker.IdempotencyKey`).
-- Each worker runs the promoter: N workers make N cheap queries per second.
+- ~~Each worker runs the promoter~~ — with Redis, only the elected leader does (Phase 8).
 - `last_error` holds only the most recent failure; there's no per-attempt history table.
 
 ---
@@ -316,7 +380,7 @@ worker process (cmd/worker)            PostgreSQL
 | Shutdown context | claims and outcome writes ignore SIGTERM, with their own timeout | Avoids the "committed, but the client saw a cancel" ambiguous outcome |
 | Forced-shutdown result | release to `pending`, not `failed` | The job didn't fail; the worker left |
 | Unknown types | workers claim only types they handle | Lets specialised worker fleets share one table |
-| Wake-up mechanism | polling with exponential backoff | Simple and robust; LISTEN/NOTIFY or Redis can come in Phase 8 |
+| Wake-up mechanism | polling with exponential backoff | Simple and robust; Redis wake-ups added in Phase 8 (polling kept as fallback) |
 | Panics | recovered per job, stack logged, `panic: …` stored | One bad handler mustn't crash the process and its other jobs |
 
 ### Known limitations (handled by later phases)
@@ -351,7 +415,7 @@ worker process (cmd/worker)            PostgreSQL
 | Logging | stdlib `log/slog`, JSON | Structured, zero dependencies |
 | Config | env vars, injectable `getenv` | 12-factor; testable |
 | Startup without DB | retry with backoff, then exit 1 | Handles compose startup order without hiding outages |
-| Compose services | Postgres only | Redis/Prometheus/Grafana arrive in Phases 8/10 |
+| Compose services | Postgres only | Redis added in Phase 8; Prometheus/Grafana arrive in Phase 10 |
 
 ---
 

@@ -16,7 +16,10 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/redis/go-redis/v9"
+
 	"forgeflow/internal/config"
+	"forgeflow/internal/coord"
 	"forgeflow/internal/recovery"
 	"forgeflow/internal/storage"
 	"forgeflow/internal/worker"
@@ -52,7 +55,31 @@ func run() error {
 	defer pool.Close()
 
 	store := storage.NewJobStore(pool)
-	p := worker.New(store, worker.Config{
+
+	// Optional coordination through Redis (Phase 8). Everything below works
+	// without it; Redis only makes it faster and cheaper.
+	var (
+		rdb      *redis.Client
+		notifier *coord.Notifier
+		elector  *coord.Elector
+		limiter  *coord.Limiter
+	)
+	if cfg.RedisURL != "" {
+		if rdb, err = coord.Connect(ctx, cfg.RedisURL, log); err != nil {
+			return err
+		}
+		defer rdb.Close()
+		notifier = coord.NewNotifier(rdb, cfg.RedisPrefix, log)
+		elector = coord.NewElector(rdb, cfg.RedisPrefix, "maintenance", cfg.WorkerID, cfg.LeaderTTL, log)
+		if len(cfg.RateLimits) > 0 {
+			limiter = coord.NewLimiter(rdb, cfg.RedisPrefix, cfg.RateLimits)
+			log.Info("rate limits enabled", "limits", fmt.Sprint(cfg.RateLimits))
+		}
+	} else {
+		log.Info("FORGEFLOW_REDIS_URL not set: polling only, every worker runs maintenance")
+	}
+
+	wcfg := worker.Config{
 		WorkerID:          cfg.WorkerID,
 		Concurrency:       cfg.WorkerConcurrency,
 		Policy:            cfg.SchedulerPolicy,
@@ -63,7 +90,16 @@ func run() error {
 		LeaseDuration:     cfg.LeaseDuration,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		Backoff:           cfg.RetryBackoff,
-	}, log)
+	}
+	// Assign only non-nil values: a nil *coord.Limiter stored in the
+	// interface would be a non-nil interface holding a nil pointer.
+	if limiter != nil {
+		wcfg.Limiter = limiter
+	}
+	if notifier != nil {
+		wcfg.Notifier = notifier
+	}
+	p := worker.New(store, wcfg, log)
 	provider, err := newFakePaymentProvider(ctx, pool)
 	if err != nil {
 		return err
@@ -72,12 +108,25 @@ func run() error {
 
 	// Every worker also sweeps for jobs abandoned by dead workers. It stops
 	// as soon as shutdown begins: other workers keep sweeping.
-	sweeper := recovery.New(store, recovery.Config{
+	scfg := recovery.Config{
 		Interval:         cfg.RecoveryInterval,
 		WorkerStaleAfter: cfg.LeaseDuration,
 		Backoff:          cfg.RetryBackoff,
 		PromoteInterval:  cfg.RetryPromoteInterval,
-	}, log)
+	}
+	if rdb != nil {
+		scfg.Leader, scfg.Notifier = elector, notifier
+		// Decide leadership before the first sweep, then keep it fresh.
+		elector.Tick(ctx)
+		electorDone := make(chan struct{})
+		go func() { elector.Run(ctx); close(electorDone) }()
+		defer func() { <-electorDone }()
+
+		listenDone := make(chan struct{})
+		go func() { notifier.Listen(ctx, p.Wake); close(listenDone) }()
+		defer func() { <-listenDone }()
+	}
+	sweeper := recovery.New(store, scfg, log)
 	sweepDone := make(chan struct{})
 	go func() { sweeper.Run(ctx); close(sweepDone) }()
 	defer func() { <-sweepDone }()

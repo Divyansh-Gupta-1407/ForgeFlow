@@ -6,10 +6,16 @@
 //   - retry promotion: 'retrying' jobs whose backoff has elapsed become
 //     'pending' (claimable) again.
 //
-// Every worker process runs a Sweeper. No leader election is needed: each
-// recovery is one atomic, SKIP LOCKED update in PostgreSQL, so overlapping
-// sweeps split the work and never recover a job twice. Running one per
-// worker also means recovery keeps working for as long as any worker is up.
+// Every worker process runs a Sweeper. Correctness never needed a leader:
+// each recovery is one atomic, SKIP LOCKED update in PostgreSQL, so
+// overlapping sweeps split the work and never recover a job twice.
+//
+// It costs, though: N workers make N copies of every maintenance query
+// (about 1.2 per second each with default intervals). With a Leader
+// (Phase 8, Redis), only the elected worker runs them; the others skip their
+// ticks. If the leader dies its lease lapses and another worker takes over;
+// if Redis is unreachable, Leader reports true everywhere and every worker
+// sweeps again, as before.
 package recovery
 
 import (
@@ -25,6 +31,16 @@ type Store interface {
 	RecoverExpiredLeases(ctx context.Context, limit int, b jobs.Backoff) ([]jobs.RecoveredJob, error)
 	PromoteDueRetries(ctx context.Context, limit int) (int, error)
 	MarkDeadWorkers(ctx context.Context, staleAfter time.Duration) ([]string, error)
+}
+
+// Leader reports whether this process should run maintenance now.
+// *coord.Elector implements it.
+type Leader interface{ IsLeader() bool }
+
+// Notifier announces that jobs became claimable. *coord.Notifier
+// implements it.
+type Notifier interface {
+	Notify(ctx context.Context, jobType string)
 }
 
 type Config struct {
@@ -45,6 +61,11 @@ type Config struct {
 	// the granularity of retry timing: a retry runs up to this much later
 	// than its backoff says. Cheap (one indexed query), so it can be short.
 	PromoteInterval time.Duration
+
+	// Leader, if set, gates every tick: only the leader sweeps and promotes.
+	Leader Leader
+	// Notifier, if set, wakes idle workers after retries are promoted.
+	Notifier Notifier
 }
 
 type Sweeper struct {
@@ -71,19 +92,27 @@ func (s *Sweeper) Run(ctx context.Context) {
 	defer sweep.Stop()
 	promote := time.NewTicker(s.cfg.PromoteInterval)
 	defer promote.Stop()
-	s.SweepOnce(ctx)
-	s.PromoteOnce(ctx)
+	if s.leading() {
+		s.SweepOnce(ctx)
+		s.PromoteOnce(ctx)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sweep.C:
-			s.SweepOnce(ctx)
+			if s.leading() {
+				s.SweepOnce(ctx)
+			}
 		case <-promote.C:
-			s.PromoteOnce(ctx)
+			if s.leading() {
+				s.PromoteOnce(ctx)
+			}
 		}
 	}
 }
+
+func (s *Sweeper) leading() bool { return s.cfg.Leader == nil || s.cfg.Leader.IsLeader() }
 
 // PromoteOnce makes every due retry claimable, in batches, and returns how
 // many it promoted.
@@ -104,6 +133,11 @@ func (s *Sweeper) PromoteOnce(ctx context.Context) int {
 	}
 	if total > 0 {
 		s.log.Debug("promoted due retries", "count", total)
+		if s.cfg.Notifier != nil {
+			// Types are not tracked per promotion; "*" wakes one idle slot
+			// per worker process, which then claims whatever is due.
+			s.cfg.Notifier.Notify(ctx, "*")
+		}
 	}
 	return total
 }

@@ -25,10 +25,27 @@ type Pinger interface {
 //   - /readyz: "can it serve traffic right now?" -> checks PostgreSQL. If this
 //     fails, a load balancer should stop routing to it, but restarting would
 //     not help (the database is the problem, not us).
-func NewHandler(db Pinger, store JobStore, log *slog.Logger) http.Handler {
+//
+// Notifier announces that a job became claimable, so idle workers can
+// claim it now instead of at their next poll (Phase 8). *coord.Notifier
+// implements it. Best effort: never an error, never blocks for long.
+type Notifier interface {
+	Notify(ctx context.Context, jobType string)
+}
+
+// Option configures optional parts of the handler.
+type Option func(*jobHandlers)
+
+// WithNotifier makes the API announce new and replayed jobs.
+func WithNotifier(n Notifier) Option { return func(h *jobHandlers) { h.notifier = n } }
+
+func NewHandler(db Pinger, store JobStore, log *slog.Logger, opts ...Option) http.Handler {
 	mux := http.NewServeMux()
 
 	jh := &jobHandlers{store: store, log: log}
+	for _, o := range opts {
+		o(jh)
+	}
 	mux.HandleFunc("POST /jobs", jh.submit)
 	mux.HandleFunc("GET /jobs", jh.list)
 	mux.HandleFunc("GET /jobs/{id}", jh.get)

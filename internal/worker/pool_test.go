@@ -447,3 +447,144 @@ func TestPermanentNil(t *testing.T) {
 		t.Error("Permanent(nil) must be nil, or a successful handler would look failed")
 	}
 }
+
+// fakeLimiter allows each limited type `tokens` times.
+type fakeLimiter struct {
+	mu       sync.Mutex
+	tokens   map[string]int
+	err      error
+	refunded []string
+	retry    time.Duration
+}
+
+func (l *fakeLimiter) Acquire(_ context.Context, types []string) (allowed, held []string, retry time.Duration, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return types, nil, 0, l.err
+	}
+	for _, t := range types {
+		n, limited := l.tokens[t]
+		switch {
+		case !limited:
+			allowed = append(allowed, t)
+		case n > 0:
+			l.tokens[t]--
+			allowed, held = append(allowed, t), append(held, t)
+		default:
+			retry = l.retry
+		}
+	}
+	return allowed, held, retry, nil
+}
+
+func (l *fakeLimiter) Refund(_ context.Context, types []string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, t := range types {
+		l.tokens[t]++
+		l.refunded = append(l.refunded, t)
+	}
+	return nil
+}
+
+// A rate-limited type is not claimed once its tokens run out, while other
+// types keep flowing; tokens taken for types that were not claimed are
+// given back.
+func TestRateLimitedTypesAreHeldBack(t *testing.T) {
+	// noops first: each noop claim takes an email token it does not use,
+	// which must be refunded, or the limit would shrink to nothing.
+	queue := []jobs.Job{job(t, "noop"), job(t, "noop")}
+	for range 5 {
+		queue = append(queue, job(t, "email"))
+	}
+	store := newFakeStore(slices.Clone(queue)...) // the fake edits its slice in place
+	lim := &fakeLimiter{tokens: map[string]int{"email": 2}, retry: 20 * time.Millisecond}
+	cfg := testConfig()
+	cfg.Concurrency = 1
+	cfg.Limiter = lim
+	p := New(store, cfg, quiet)
+	p.Register("email", func(context.Context, jobs.Job) error { return nil })
+	p.Register("noop", func(context.Context, jobs.Job) error { return nil })
+
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 4 }); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // a limited claim would complete in this time
+	types := map[string]int{}
+	for _, id := range store.completed {
+		for _, j := range queue {
+			if j.ID == id {
+				types[j.Type]++
+			}
+		}
+	}
+	if types["email"] != 2 || types["noop"] != 2 {
+		t.Fatalf("completed %v; want 2 email (the limit) and both noop", types)
+	}
+	if lim.tokens["email"] != 0 || len(lim.refunded) < 2 {
+		t.Fatalf("email tokens left = %d, refunds = %v; the noop claims must refund their email tokens",
+			lim.tokens["email"], lim.refunded)
+	}
+}
+
+// Redis down: the limiter errors, and the pool claims without limits
+// rather than stopping.
+func TestRateLimiterFailureFailsOpen(t *testing.T) {
+	store := newFakeStore(job(t, "email"))
+	cfg := testConfig()
+	cfg.Limiter = &fakeLimiter{err: errors.New("redis: connection refused")}
+	p := New(store, cfg, quiet)
+	p.Register("email", func(context.Context, jobs.Job) error { return nil })
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 1 }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A wake-up makes an idle slot claim at once, instead of at its next poll.
+func TestWakeCutsPollWaitShort(t *testing.T) {
+	store := newFakeStore()
+	cfg := testConfig()
+	cfg.PollInterval, cfg.MaxPollInterval = 10*time.Second, 10*time.Second
+	p := New(store, cfg, quiet)
+	p.Register("noop", func(context.Context, jobs.Job) error { return nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- p.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond) // both slots polled once and are now idle for 10s
+
+	store.mu.Lock()
+	store.queue = append(store.queue, job(t, "noop"))
+	store.mu.Unlock()
+	start := time.Now()
+	p.Wake("other.type") // not ours: must not wake anyone
+	p.Wake("noop")
+	for store.outcomes() == 0 {
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("job not claimed within 2s of a wake-up (poll interval 10s)")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("claimed %s after wake-up", time.Since(start).Round(time.Millisecond))
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A wake-up for a type this pool does not handle is ignored.
+func TestWakeIgnoresForeignTypes(t *testing.T) {
+	p := New(newFakeStore(), testConfig(), quiet)
+	p.Register("noop", func(context.Context, jobs.Job) error { return nil })
+	p.Wake("video.encode")
+	if len(p.wake) != 0 {
+		t.Fatal("foreign wake-up queued")
+	}
+	for range 10 {
+		p.Wake("*")
+	}
+	if len(p.wake) != cap(p.wake) {
+		t.Fatalf("%d wake tokens, want them capped at %d", len(p.wake), cap(p.wake))
+	}
+}

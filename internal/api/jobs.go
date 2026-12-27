@@ -38,8 +38,18 @@ const (
 )
 
 type jobHandlers struct {
-	store JobStore
-	log   *slog.Logger
+	store    JobStore
+	log      *slog.Logger
+	notifier Notifier // optional
+}
+
+// notify wakes idle workers for a job that just became claimable. Called
+// only after the store returned, i.e. after the row is committed: a worker
+// woken earlier would find nothing.
+func (h *jobHandlers) notify(r *http.Request, jobType string) {
+	if h.notifier != nil {
+		h.notifier.Notify(r.Context(), jobType)
+	}
 }
 
 type submitJobRequest struct {
@@ -126,6 +136,7 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 		h.log.Info("duplicate submission, returning existing job", "job_id", created.ID, "type", created.Type)
 	} else {
 		h.log.Info("job accepted", "job_id", created.ID, "type", created.Type)
+		h.notify(r, created.Type)
 	}
 
 	w.Header().Set("Location", "/jobs/"+created.ID.String())
@@ -299,6 +310,7 @@ func (h *jobHandlers) retry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.log.Info("job replayed from dead-letter queue", "job_id", job.ID, "type", job.Type)
+	h.notify(r, job.Type)
 	writeJSON(w, http.StatusAccepted, job)
 }
 

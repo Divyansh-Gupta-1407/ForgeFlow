@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"forgeflow/internal/coord"
 	"forgeflow/internal/jobs"
 	"forgeflow/internal/scheduler"
 )
@@ -64,6 +65,20 @@ type Config struct {
 	RetryBackoff jobs.Backoff
 	// RetryPromoteInterval is how often due retries become claimable.
 	RetryPromoteInterval time.Duration
+
+	// Coordination (Phase 8). RedisURL empty disables Redis entirely: the
+	// system then runs exactly as in Phase 7 (polling, every worker sweeps,
+	// no rate limits). Redis is never required for correctness.
+	RedisURL string
+	// RedisPrefix namespaces every key and channel, so several environments
+	// (or test runs) can share one Redis.
+	RedisPrefix string
+	// LeaderTTL is the maintenance leader's lease. A dead leader is replaced
+	// within about this long; the leader renews every LeaderTTL/3.
+	LeaderTTL time.Duration
+	// RateLimits caps how many jobs of a type start per period, fleet-wide.
+	// Needs Redis. Every worker must be given the same limits.
+	RateLimits []coord.RateLimit
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -141,6 +156,22 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	cfg.RetryPromoteInterval, err = duration(getenv, "FORGEFLOW_RETRY_PROMOTE_INTERVAL", time.Second)
 	errs = append(errs, err)
+
+	cfg.RedisURL = str(getenv, "FORGEFLOW_REDIS_URL", "")
+	cfg.RedisPrefix = str(getenv, "FORGEFLOW_REDIS_PREFIX", "forgeflow:")
+	cfg.LeaderTTL, err = duration(getenv, "FORGEFLOW_LEADER_TTL", 10*time.Second)
+	errs = append(errs, err)
+	if err == nil && cfg.LeaderTTL < time.Second {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_LEADER_TTL must be at least 1s, got %s", cfg.LeaderTTL))
+	}
+	cfg.RateLimits, err = coord.ParseRateLimits(getenv("FORGEFLOW_RATE_LIMITS"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_RATE_LIMITS: %w", err))
+	}
+	if len(cfg.RateLimits) > 0 && cfg.RedisURL == "" {
+		// Silently ignoring configured limits would be worse than refusing.
+		errs = append(errs, errors.New("FORGEFLOW_RATE_LIMITS needs FORGEFLOW_REDIS_URL"))
+	}
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(lvl)); err != nil {

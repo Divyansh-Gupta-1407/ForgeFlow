@@ -14,6 +14,7 @@ import (
 
 	"forgeflow/internal/api"
 	"forgeflow/internal/config"
+	"forgeflow/internal/coord"
 	"forgeflow/internal/storage"
 )
 
@@ -46,9 +47,21 @@ func run() error {
 	}
 	defer pool.Close()
 
+	// Optional: announce new jobs over Redis so idle workers start them at
+	// once (Phase 8). Without it, workers find them by polling.
+	var opts []api.Option
+	if cfg.RedisURL != "" {
+		rdb, err := coord.Connect(ctx, cfg.RedisURL, log)
+		if err != nil {
+			return err
+		}
+		defer rdb.Close()
+		opts = append(opts, api.WithNotifier(coord.NewNotifier(rdb, cfg.RedisPrefix, log)))
+	}
+
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
-		Handler: api.NewHandler(pool, storage.NewJobStore(pool), log),
+		Handler: api.NewHandler(pool, storage.NewJobStore(pool), log, opts...),
 		// Timeouts protect against slow or malicious clients holding
 		// connections (and goroutines) open forever.
 		ReadHeaderTimeout: 5 * time.Second,

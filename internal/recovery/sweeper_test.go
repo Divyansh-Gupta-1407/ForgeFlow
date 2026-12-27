@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,4 +133,72 @@ func TestPromotesDueRetriesOnItsOwnInterval(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+type fakeLeader struct{ v atomic.Bool }
+
+func (l *fakeLeader) IsLeader() bool { return l.v.Load() }
+
+type fakeNotifier struct{ types chan string }
+
+func (n *fakeNotifier) Notify(_ context.Context, t string) { n.types <- t }
+
+// Only the leader runs maintenance; followers skip their ticks entirely, so
+// N workers cost one set of maintenance queries instead of N.
+func TestOnlyLeaderSweeps(t *testing.T) {
+	store := &fakeStore{expired: 3, due: 2}
+	leader := &fakeLeader{}
+	s := New(store, Config{Interval: 10 * time.Millisecond, PromoteInterval: 10 * time.Millisecond,
+		WorkerStaleAfter: time.Minute, Leader: leader}, quiet)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+
+	time.Sleep(100 * time.Millisecond)
+	store.mu.Lock()
+	calls := store.calls + store.deadCalls + store.promoted
+	store.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("follower made %d maintenance calls, want 0", calls)
+	}
+
+	leader.v.Store(true) // elected
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		store.mu.Lock()
+		ok := store.expired == 0 && store.promoted == 2
+		store.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader did not sweep and promote")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+// Promoted retries are pending now: wake the workers.
+func TestPromotionWakesWorkers(t *testing.T) {
+	store := &fakeStore{due: 3}
+	n := &fakeNotifier{types: make(chan string, 10)}
+	s := New(store, Config{Interval: time.Minute, WorkerStaleAfter: time.Minute, Notifier: n}, quiet)
+	if got := s.PromoteOnce(context.Background()); got != 3 {
+		t.Fatalf("promoted %d", got)
+	}
+	select {
+	case typ := <-n.types:
+		if typ != "*" {
+			t.Fatalf("notified %q, want *", typ)
+		}
+	default:
+		t.Fatal("no wake-up after promoting retries")
+	}
+	// Nothing promoted: no wake-up.
+	s.PromoteOnce(context.Background())
+	if len(n.types) != 0 {
+		t.Fatal("wake-up sent although nothing was promoted")
+	}
 }

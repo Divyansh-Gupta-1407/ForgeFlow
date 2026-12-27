@@ -1,8 +1,9 @@
 # ForgeFlow local development infrastructure.
 #
-# Phase 1 runs only PostgreSQL (the source of truth). Redis, Prometheus and
-# Grafana are added in the phases that introduce them (8 and 10), so that
-# nothing runs that the code does not use yet.
+# PostgreSQL is the source of truth (Phase 1). Redis (Phase 8) only
+# coordinates: wake-ups, leader election, rate limits; losing all of its data
+# loses no job. Prometheus and Grafana arrive in Phase 10, so that nothing
+# runs that the code does not use yet.
 #
 # Usage (from the repository root):
 #   docker compose -f docker/docker-compose.yml up -d
@@ -28,6 +29,21 @@ services:
       # "healthy" only once Postgres accepts connections, not merely when the
       # container process has started.
       test: ["CMD-SHELL", "pg_isready -U forgeflow -d forgeflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    # No persistence on purpose: nothing in Redis has to survive a restart.
+    # Every key either expires on its own (leader lock, rate-limit buckets) or
+    # is a fire-and-forget message (wake-ups).
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 30

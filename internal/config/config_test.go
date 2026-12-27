@@ -177,3 +177,37 @@ func TestLoadRetrySettings(t *testing.T) {
 		t.Error("max < base must be rejected")
 	}
 }
+
+func TestCoordinationConfig(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RedisURL != "" || cfg.RedisPrefix != "forgeflow:" || cfg.LeaderTTL != 10*time.Second || cfg.RateLimits != nil {
+		t.Errorf("defaults = %q %q %s %v", cfg.RedisURL, cfg.RedisPrefix, cfg.LeaderTTL, cfg.RateLimits)
+	}
+
+	cfg, err = Load(env(map[string]string{
+		"FORGEFLOW_REDIS_URL":   "redis://localhost:6379/0",
+		"FORGEFLOW_RATE_LIMITS": "email.send=10/s, report=100/m",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.RateLimits) != 2 || cfg.RateLimits[0].String() != "email.send=10/1s" || cfg.RateLimits[1].Per != time.Minute {
+		t.Errorf("rate limits = %v", cfg.RateLimits)
+	}
+
+	for name, vars := range map[string]map[string]string{
+		"limits without redis": {"FORGEFLOW_RATE_LIMITS": "email.send=10/s"},
+		"bad limit":            {"FORGEFLOW_REDIS_URL": "redis://x", "FORGEFLOW_RATE_LIMITS": "email.send=10"},
+		"zero limit":           {"FORGEFLOW_REDIS_URL": "redis://x", "FORGEFLOW_RATE_LIMITS": "email.send=0/s"},
+		"bad unit":             {"FORGEFLOW_REDIS_URL": "redis://x", "FORGEFLOW_RATE_LIMITS": "email.send=1/d"},
+		"duplicate":            {"FORGEFLOW_REDIS_URL": "redis://x", "FORGEFLOW_RATE_LIMITS": "a=1/s,a=2/s"},
+		"short leader ttl":     {"FORGEFLOW_LEADER_TTL": "500ms"},
+	} {
+		if _, err := Load(env(vars)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}

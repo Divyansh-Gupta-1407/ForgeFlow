@@ -471,3 +471,39 @@ func TestSubmitRejectsBadIdempotencyKey(t *testing.T) {
 		t.Errorf("two keys: status %d, want 400", rec.Code)
 	}
 }
+
+type recordingNotifier struct {
+	mu    sync.Mutex
+	types []string
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, t string) {
+	n.mu.Lock()
+	n.types = append(n.types, t)
+	n.mu.Unlock()
+}
+
+// New jobs and DLQ replays are announced; a deduplicated resubmission is
+// not (no new job became claimable), and nor is a rejected request.
+func TestSubmitAndRetryNotifyWorkers(t *testing.T) {
+	store := newFakeStore()
+	n := &recordingNotifier{}
+	h := NewHandler(fakePinger{}, store, quiet, WithNotifier(n))
+
+	doWithKey(h, "k", `{"type":"email.send"}`)
+	doWithKey(h, "k", `{"type":"email.send"}`)             // replay of the same request
+	do(h, http.MethodPost, "/jobs", `{"type":"BAD TYPE"}`) // rejected
+
+	var failed jobs.Job
+	for _, j := range store.jobs {
+		j.Status = jobs.StatusFailed
+		store.jobs[j.ID] = j
+		failed = j
+	}
+	if rec := do(h, http.MethodPost, "/jobs/"+failed.ID.String()+"/retry", ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("retry: %d", rec.Code)
+	}
+	if !slices.Equal(n.types, []string{"email.send", "email.send"}) {
+		t.Fatalf("notified %v; want one for the new job and one for the replay", n.types)
+	}
+}

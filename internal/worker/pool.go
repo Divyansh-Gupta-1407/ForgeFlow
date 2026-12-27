@@ -71,6 +71,19 @@ type Store interface {
 	DeregisterWorker(ctx context.Context, workerID string) error
 }
 
+// Limiter enforces fleet-wide rate limits per job type (Phase 8).
+// *coord.Limiter implements it. See coord.Limiter.Acquire for the contract.
+type Limiter interface {
+	Acquire(ctx context.Context, types []string) (allowed, held []string, retryAfter time.Duration, err error)
+	Refund(ctx context.Context, types []string) error
+}
+
+// Notifier announces that a job of a type became claimable (Phase 8).
+// *coord.Notifier implements it. Best effort: it never returns an error.
+type Notifier interface {
+	Notify(ctx context.Context, jobType string)
+}
+
 type Config struct {
 	WorkerID        string
 	Concurrency     int
@@ -90,6 +103,10 @@ type Config struct {
 
 	// Backoff schedules retries after transient failures.
 	Backoff jobs.Backoff
+
+	// Optional Redis-backed coordination (nil = off).
+	Limiter  Limiter
+	Notifier Notifier
 }
 
 // storeTimeout bounds every individual store call. Store calls deliberately do
@@ -104,6 +121,10 @@ type Pool struct {
 
 	mu      sync.Mutex
 	flights map[uuid.UUID]*flight // jobs currently held by this pool
+
+	// wake holds wake-up tokens for idle slots: one per Wake call, so one
+	// announced job wakes one slot of this process, not all of them.
+	wake chan struct{}
 }
 
 func New(store Store, cfg Config, log *slog.Logger) *Pool {
@@ -113,6 +134,24 @@ func New(store Store, cfg Config, log *slog.Logger) *Pool {
 		log:      log.With("worker_id", cfg.WorkerID),
 		handlers: map[string]Handler{},
 		flights:  map[uuid.UUID]*flight{},
+		wake:     make(chan struct{}, max(cfg.Concurrency, 1)),
+	}
+}
+
+// Wake tells the pool that a job of jobType (or of any type, for "*") may
+// have become claimable, so an idle slot should claim now instead of at its
+// next poll. Safe to call from any goroutine once handlers are registered.
+// If no slot is idle the token waits for the next slot to become idle,
+// which then claims at once (there may be more work than slots).
+func (p *Pool) Wake(jobType string) {
+	if jobType != "*" {
+		if _, ok := p.handlers[jobType]; !ok {
+			return // not ours: another worker pool handles it
+		}
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default: // every slot already has a pending wake-up
 	}
 }
 
@@ -235,12 +274,12 @@ func (p *Pool) deregister() {
 
 // loop is one execution slot: claim, execute, repeat. Idle slots back off
 // exponentially so an empty queue costs a few queries per second, not
-// thousands.
+// thousands. A wake-up (Wake) cuts the wait short.
 func (p *Pool) loop(ctx, execCtx context.Context, slot int, types []string) {
 	log := p.log.With("slot", slot)
 	wait := p.cfg.PollInterval
 	for ctx.Err() == nil {
-		job, leaseBase, ok, err := p.claim(ctx, types)
+		job, leaseBase, ok, limited, err := p.claim(ctx, log, types)
 		switch {
 		case err != nil:
 			log.Error("claim failed", "err", err, "retry_in", wait.String())
@@ -249,10 +288,17 @@ func (p *Pool) loop(ctx, execCtx context.Context, slot int, types []string) {
 			p.execute(execCtx, log, job, leaseBase)
 			continue
 		}
-		// Queue empty or database trouble: wait, then poll again.
+		// Queue empty, rate limited, or database trouble: wait, then poll
+		// again. A rate limit's refill time bounds the wait, so a limited
+		// type resumes as soon as it may.
+		sleep := wait
+		if limited > 0 {
+			sleep = min(sleep, limited)
+		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(wait):
+		case <-time.After(sleep):
+		case <-p.wake:
 		}
 		wait = min(wait*2, p.cfg.MaxPollInterval)
 	}
@@ -268,14 +314,40 @@ func (p *Pool) loop(ctx, execCtx context.Context, slot int, types []string) {
 // leaseBase is when the request was SENT. Postgres set the lease's expiry
 // at some moment after that, so "leaseBase + LeaseDuration" is never later
 // than the database's expiry. Self-fencing (leases.go) counts from it.
-func (p *Pool) claim(ctx context.Context, types []string) (job jobs.Job, leaseBase time.Time, ok bool, err error) {
+//
+// With a rate limiter, claim first takes a token for every limited type it
+// may claim, claims among the types that got one, then refunds the tokens it
+// did not use. limited > 0 means some types were held back for about that
+// long. Taking before claiming means a limit is never exceeded, at the cost
+// of tokens being briefly unavailable while other slots hold them.
+func (p *Pool) claim(ctx context.Context, log *slog.Logger, types []string) (job jobs.Job, leaseBase time.Time, ok bool, limited time.Duration, err error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
 	defer cancel()
+
+	allowed, held := types, []string(nil)
+	if p.cfg.Limiter != nil {
+		var lerr error
+		allowed, held, limited, lerr = p.cfg.Limiter.Acquire(cctx, types)
+		if lerr != nil {
+			log.Warn("rate limiter unavailable, claiming without limits", "err", lerr)
+		}
+		if len(allowed) == 0 {
+			return job, leaseBase, false, limited, nil
+		}
+	}
+
 	leaseBase = time.Now()
 	job, ok, err = p.store.Claim(cctx, scheduler.ClaimRequest{
-		WorkerID: p.cfg.WorkerID, Types: types, Policy: p.cfg.Policy, Lease: p.cfg.LeaseDuration,
+		WorkerID: p.cfg.WorkerID, Types: allowed, Policy: p.cfg.Policy, Lease: p.cfg.LeaseDuration,
 	})
-	return job, leaseBase, ok, err
+
+	if len(held) > 0 {
+		unused := slices.DeleteFunc(slices.Clone(held), func(t string) bool { return ok && t == job.Type })
+		if rerr := p.cfg.Limiter.Refund(cctx, unused); rerr != nil {
+			log.Warn("rate limiter refund failed; limits are briefly stricter", "err", rerr)
+		}
+	}
+	return job, leaseBase, ok, limited, err
 }
 
 func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, leaseBase time.Time) {
@@ -332,6 +404,9 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		storeErr = p.record(f, log, "release", func(ctx context.Context) error {
 			return p.store.Release(ctx, hold, p.cfg.WorkerID)
 		})
+		if storeErr == nil && p.cfg.Notifier != nil {
+			p.cfg.Notifier.Notify(execCtx, job.Type) // another worker can take it at once
+		}
 		log.Warn("job interrupted by shutdown, released to queue", "duration", elapsed.String())
 	default:
 		fl := jobs.Failure{Reason: err.Error(), Permanent: IsPermanent(err)}

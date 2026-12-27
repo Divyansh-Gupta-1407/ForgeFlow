@@ -49,7 +49,11 @@ func (f *fakeStore) RecoverExpiredLeases(_ context.Context, limit int, _ jobs.Ba
 	f.expired -= n
 	out := make([]jobs.RecoveredJob, n)
 	for i := range out {
-		out[i] = jobs.RecoveredJob{ID: uuid.Must(uuid.NewV7()), WorkerID: "w-dead", Attempt: 1, LeaseExpiredAt: time.Now()}
+		out[i] = jobs.RecoveredJob{ID: uuid.Must(uuid.NewV7()), WorkerID: "w-dead", Attempt: 1, LeaseExpiredAt: time.Now(),
+			Outcome: jobs.StatusRetrying}
+		if f.expired%3 == 0 && i == 0 {
+			out[i].Outcome = jobs.StatusFailed // some recovered jobs had no retries left
+		}
 	}
 	return out, nil
 }
@@ -200,5 +204,29 @@ func TestPromotionWakesWorkers(t *testing.T) {
 	s.PromoteOnce(context.Background())
 	if len(n.types) != 0 {
 		t.Fatal("wake-up sent although nothing was promoted")
+	}
+}
+
+type countingRecorder struct {
+	recovered          map[jobs.Status]int
+	promoted, deadWkrs int
+}
+
+func (r *countingRecorder) LeasesRecovered(o jobs.Status, n int) { r.recovered[o] += n }
+func (r *countingRecorder) RetriesPromoted(n int)                { r.promoted += n }
+func (r *countingRecorder) WorkersMarkedDead(n int)              { r.deadWkrs += n }
+
+// Maintenance work is counted, split by what became of recovered jobs.
+func TestSweeperReportsMetrics(t *testing.T) {
+	store := &fakeStore{expired: 250, due: 7}
+	rec := &countingRecorder{recovered: map[jobs.Status]int{}}
+	s := New(store, Config{Interval: time.Hour, BatchSize: 100, Metrics: rec}, quiet)
+	s.SweepOnce(context.Background())
+	s.PromoteOnce(context.Background())
+	if total := rec.recovered[jobs.StatusRetrying] + rec.recovered[jobs.StatusFailed]; total != 250 || rec.recovered[jobs.StatusFailed] == 0 {
+		t.Errorf("recovered = %v, want 250 in total, some dead-lettered", rec.recovered)
+	}
+	if rec.promoted != 7 || rec.deadWkrs != 1 {
+		t.Errorf("promoted %d, workers marked dead %d; want 7 and 1", rec.promoted, rec.deadWkrs)
 	}
 }

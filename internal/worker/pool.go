@@ -108,7 +108,49 @@ type Config struct {
 	// Optional Redis-backed coordination (nil = off).
 	Limiter  Limiter
 	Notifier Notifier
+
+	// Observer receives execution events for metrics (nil = off).
+	Observer Observer
 }
+
+// Outcome is what became of one execution of a job, as recorded.
+type Outcome string
+
+const (
+	OutcomeSucceeded    Outcome = "succeeded"
+	OutcomeRetry        Outcome = "retry"         // failed; will be retried after backoff
+	OutcomeDeadLettered Outcome = "dead_lettered" // failed for good; in the DLQ
+	OutcomeReleased     Outcome = "released"      // handed back unfinished (shutdown)
+	OutcomeLeaseLost    Outcome = "lease_lost"    // abandoned: the lease could not be renewed
+	OutcomeFenced       Outcome = "fenced"        // result refused: a newer attempt owns the job
+	OutcomeUnrecorded   Outcome = "unrecorded"    // result could not be written; recovery will retry the job
+)
+
+// Outcomes lists every Outcome.
+var Outcomes = []Outcome{OutcomeSucceeded, OutcomeRetry, OutcomeDeadLettered, OutcomeReleased,
+	OutcomeLeaseLost, OutcomeFenced, OutcomeUnrecorded}
+
+// Observer is told what the pool does, for metrics (Phase 10).
+// *metrics.Worker implements it. Calls are made inline on the job's
+// goroutine, so they must be cheap and must not block.
+type Observer interface {
+	// JobStarted: a job was claimed after waiting queueWait as pending.
+	JobStarted(jobType string, queueWait time.Duration)
+	// JobFinished: the handler ran for took and returned an error or not
+	// (handlerOK); outcome is what was then recorded.
+	JobFinished(jobType string, handlerOK bool, took time.Duration, outcome Outcome)
+	// ClaimFailed: a claim query failed (database trouble).
+	ClaimFailed()
+	// RateLimited: a claim skipped jobType because its rate limit was spent.
+	RateLimited(jobType string)
+}
+
+type noopObserver struct{}
+
+func (noopObserver) JobStarted(string, time.Duration)                 {}
+func (noopObserver) JobFinished(string, bool, time.Duration, Outcome) {}
+func (noopObserver) ClaimFailed()                                     {}
+func (noopObserver) RateLimited(string)                               {}
 
 // storeTimeout bounds every individual store call. Store calls deliberately do
 // not use the shutdown context: see claim().
@@ -129,6 +171,9 @@ type Pool struct {
 }
 
 func New(store Store, cfg Config, log *slog.Logger) *Pool {
+	if cfg.Observer == nil {
+		cfg.Observer = noopObserver{}
+	}
 	return &Pool{
 		store:    store,
 		cfg:      cfg,
@@ -159,6 +204,16 @@ func (p *Pool) Wake(jobType string) {
 // Register adds the handler for a job type. Call it before Run. Like
 // http.HandleFunc, it panics on programmer errors (duplicate or nil handler)
 // so they surface at startup, not as stuck jobs later.
+// Types returns the registered job types, sorted.
+func (p *Pool) Types() []string {
+	types := make([]string, 0, len(p.handlers))
+	for t := range p.handlers {
+		types = append(types, t)
+	}
+	slices.Sort(types)
+	return types
+}
+
 func (p *Pool) Register(jobType string, h Handler) {
 	if h == nil {
 		panic("worker: nil handler for " + jobType)
@@ -191,11 +246,7 @@ func (p *Pool) Run(ctx context.Context) error {
 		return fmt.Errorf("worker: lease (%s) must be at least twice the heartbeat interval (%s)",
 			p.cfg.LeaseDuration, p.cfg.HeartbeatInterval)
 	}
-	types := make([]string, 0, len(p.handlers))
-	for t := range p.handlers {
-		types = append(types, t)
-	}
-	slices.Sort(types)
+	types := p.Types()
 
 	if err := p.register(types); err != nil {
 		return err
@@ -283,6 +334,7 @@ func (p *Pool) loop(ctx, execCtx context.Context, slot int, types []string) {
 		job, leaseBase, ok, limited, err := p.claim(ctx, log, types)
 		switch {
 		case err != nil:
+			p.cfg.Observer.ClaimFailed()
 			log.Error("claim failed", "err", err, "retry_in", wait.String())
 		case ok:
 			wait = p.cfg.PollInterval
@@ -332,6 +384,11 @@ func (p *Pool) claim(ctx context.Context, log *slog.Logger, types []string) (job
 		if lerr != nil {
 			log.Warn("rate limiter unavailable, claiming without limits", "err", lerr)
 		}
+		for _, t := range types {
+			if !slices.Contains(allowed, t) {
+				p.cfg.Observer.RateLimited(t)
+			}
+		}
 		if len(allowed) == 0 {
 			return job, leaseBase, false, limited, nil
 		}
@@ -354,14 +411,20 @@ func (p *Pool) claim(ctx context.Context, log *slog.Logger, types []string) (job
 func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, leaseBase time.Time) {
 	hold := jobs.LeaseHold{JobID: job.ID, Attempt: job.Attempt}
 	log = log.With("job_id", job.ID, "type", job.Type, "priority", job.Priority, "attempt", job.Attempt)
-	// Queue wait (submitted -> started) is the number scheduling policies
-	// trade off; logging it per job makes their effect visible.
-	var wait time.Duration
-	if job.StartedAt != nil {
-		wait = job.StartedAt.Sub(job.CreatedAt)
-	}
-	log.Info("job started", "queue_wait", wait.String())
+	// Queue wait (claimable -> claimed) is the number scheduling policies
+	// trade off; logging it per job makes their effect visible. It is
+	// measured from when the job became pending, not from submission: a
+	// retry's backoff or a workflow job's wait for its dependencies is not
+	// time spent queueing.
+	log.Info("job started", "queue_wait", job.QueueWait.String())
+	p.cfg.Observer.JobStarted(job.Type, job.QueueWait)
 	start := time.Now()
+	var (
+		err     error
+		elapsed time.Duration
+		outcome = OutcomeUnrecorded
+	)
+	defer func() { p.cfg.Observer.JobFinished(job.Type, err == nil, elapsed, outcome) }()
 
 	// Three ways the handler's context can end, distinguishable afterwards:
 	//   execCtx cancelled        -> forced shutdown       (release)
@@ -374,13 +437,13 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 	defer loseLease(nil)
 	defer p.untrack(hold.JobID)
 
-	err := runHandler(withExecution(jobCtx, p.store, job), p.handlers[job.Type], job, log)
+	err = runHandler(withExecution(jobCtx, p.store, job), p.handlers[job.Type], job, log)
 
 	f.recording.Store(true)
 	timedOut := errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 	leaseCause := context.Cause(leaseCtx)
 	cancelTimeout()
-	elapsed := time.Since(start)
+	elapsed = time.Since(start)
 
 	// Record the outcome even if execCtx was just cancelled: the result
 	// must reach the database.
@@ -395,6 +458,7 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 			return err
 		})
 		if storeErr == nil {
+			outcome = OutcomeSucceeded
 			log.Info("job succeeded", "duration", elapsed.String())
 			// Dependents this success unblocked (workflows, Phase 9) are
 			// claimable now; wake workers for them instead of waiting for a
@@ -409,6 +473,7 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 	case errors.Is(leaseCause, ErrLeaseLost):
 		// We no longer own the job; another attempt may be running it.
 		// Writing anything would be wrong, and fencing would refuse it.
+		outcome = OutcomeLeaseLost
 		log.Warn("job abandoned: lease lost", "duration", elapsed.String(), "cause", leaseCause.Error())
 		return
 	case execCtx.Err() != nil:
@@ -416,8 +481,11 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		storeErr = p.record(f, log, "release", func(ctx context.Context) error {
 			return p.store.Release(ctx, hold, p.cfg.WorkerID)
 		})
-		if storeErr == nil && p.cfg.Notifier != nil {
-			p.cfg.Notifier.Notify(execCtx, job.Type) // another worker can take it at once
+		if storeErr == nil {
+			outcome = OutcomeReleased
+			if p.cfg.Notifier != nil {
+				p.cfg.Notifier.Notify(execCtx, job.Type) // another worker can take it at once
+			}
 		}
 		log.Warn("job interrupted by shutdown, released to queue", "duration", elapsed.String())
 	default:
@@ -431,11 +499,16 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 			return err
 		})
 		if storeErr == nil {
+			outcome = OutcomeRetry
+			if out.Status == jobs.StatusFailed {
+				outcome = OutcomeDeadLettered
+			}
 			logFailure(log, out, fl, elapsed)
 		}
 	}
 
 	if errors.Is(storeErr, jobs.ErrNotOwner) {
+		outcome = OutcomeFenced
 		// Fencing rejected the write: the job was recovered and re-claimed
 		// as a newer attempt while we ran it. Not ours to record.
 		log.Warn("job outcome discarded by fencing: a newer attempt owns the job", "duration", elapsed.String())

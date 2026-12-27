@@ -15,6 +15,7 @@ import (
 	"forgeflow/internal/api"
 	"forgeflow/internal/config"
 	"forgeflow/internal/coord"
+	"forgeflow/internal/metrics"
 	"forgeflow/internal/storage"
 )
 
@@ -47,9 +48,17 @@ func run() error {
 	}
 	defer pool.Close()
 
+	store := storage.NewJobStore(pool)
+
+	// Metrics (Phase 10): request rate/latency, this process's DB pool, and
+	// the shared queue's state (read from PostgreSQL on each scrape; the
+	// API is the one process kind that exports it).
+	reg := metrics.NewRegistry()
+	reg.MustRegister(metrics.NewQueueCollector(store, log), metrics.NewPoolCollector(store))
+	opts := []api.Option{api.WithMetrics(metrics.Handler(reg), metrics.NewHTTP(reg).Wrap)}
+
 	// Optional: announce new jobs over Redis so idle workers start them at
 	// once (Phase 8). Without it, workers find them by polling.
-	var opts []api.Option
 	if cfg.RedisURL != "" {
 		rdb, err := coord.Connect(ctx, cfg.RedisURL, log)
 		if err != nil {
@@ -61,7 +70,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
-		Handler: api.NewHandler(pool, storage.NewJobStore(pool), log, opts...),
+		Handler: api.NewHandler(pool, store, log, opts...),
 		// Timeouts protect against slow or malicious clients holding
 		// connections (and goroutines) open forever.
 		ReadHeaderTimeout: 5 * time.Second,

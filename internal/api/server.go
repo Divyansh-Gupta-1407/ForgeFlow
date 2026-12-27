@@ -39,6 +39,13 @@ type Option func(*jobHandlers)
 // WithNotifier makes the API announce new and replayed jobs.
 func WithNotifier(n Notifier) Option { return func(h *jobHandlers) { h.notifier = n } }
 
+// WithMetrics serves metricsHandler at GET /metrics and passes every
+// request through instrument (e.g. (*metrics.HTTP).Wrap), which sees the
+// matched route pattern after the router has run.
+func WithMetrics(metricsHandler http.Handler, instrument func(http.Handler) http.Handler) Option {
+	return func(h *jobHandlers) { h.metricsHandler, h.instrument = metricsHandler, instrument }
+}
+
 func NewHandler(db Pinger, store JobStore, log *slog.Logger, opts ...Option) http.Handler {
 	mux := http.NewServeMux()
 
@@ -73,6 +80,12 @@ func NewHandler(db Pinger, store JobStore, log *slog.Logger, opts ...Option) htt
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "postgres": "ok"})
 	})
 
+	if jh.metricsHandler != nil {
+		mux.Handle("GET /metrics", jh.metricsHandler)
+	}
+	if jh.instrument != nil {
+		return jh.instrument(mux)
+	}
 	return mux
 }
 

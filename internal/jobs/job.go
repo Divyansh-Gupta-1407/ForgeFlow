@@ -92,6 +92,11 @@ type Job struct {
 	WorkflowID  *uuid.UUID `json:"workflow_id,omitempty"`
 	Name        *string    `json:"name,omitempty"`
 	PendingDeps int        `json:"pending_deps,omitempty"`
+
+	// QueueWait is set only on a job just returned by a claim: how long it
+	// had been claimable (pending) before this claim took it, on the
+	// database clock. Not stored.
+	QueueWait time.Duration `json:"-"`
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an

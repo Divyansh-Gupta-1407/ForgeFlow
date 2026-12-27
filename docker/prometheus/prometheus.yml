@@ -1,0 +1,37 @@
+# Prometheus for local development (Phase 10).
+#
+# The ForgeFlow binaries run on the host (go run / ./bin/...), not in
+# compose, so targets are host.docker.internal (mapped to the host by
+# extra_hosts in docker-compose.yml). Phase 12 moves the binaries into
+# compose and these targets with them.
+global:
+  # 5s for quick feedback while developing; 15-30s is typical in production.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  # Keep the classic buckets/_sum/_count of histograms as well as the
+  # native histogram, so rules and averages work either way.
+  always_scrape_classic_histograms: true
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  # The API: HTTP metrics, its DB pool, and the queue's state (jobs by
+  # status/type, oldest pending job, workflows), read from PostgreSQL.
+  - job_name: forgeflow-api
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+
+  # Workers: execution events, slots, maintenance. Each worker on one host
+  # needs its own FORGEFLOW_WORKER_METRICS_ADDR; these are the ports the
+  # README uses (:9101, :9102, :9103). An unused port shows as a down target.
+  - job_name: forgeflow-worker
+    static_configs:
+      - targets:
+          - host.docker.internal:9101
+          - host.docker.internal:9102
+          - host.docker.internal:9103
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

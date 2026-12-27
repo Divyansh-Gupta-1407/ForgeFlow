@@ -43,6 +43,16 @@ type Notifier interface {
 	Notify(ctx context.Context, jobType string)
 }
 
+// Recorder counts maintenance work, for metrics (Phase 10).
+// *metrics.Worker implements it.
+type Recorder interface {
+	// LeasesRecovered: n expired leases were recovered into outcome
+	// (StatusRetrying, or StatusFailed when the budget was spent).
+	LeasesRecovered(outcome jobs.Status, n int)
+	RetriesPromoted(n int)
+	WorkersMarkedDead(n int)
+}
+
 type Config struct {
 	// Interval between sweeps. Worst-case time to notice a dead worker is
 	// about LeaseDuration + Interval.
@@ -66,6 +76,8 @@ type Config struct {
 	Leader Leader
 	// Notifier, if set, wakes idle workers after retries are promoted.
 	Notifier Notifier
+	// Metrics, if set, counts recoveries, promotions and dead workers.
+	Metrics Recorder
 }
 
 type Sweeper struct {
@@ -132,6 +144,9 @@ func (s *Sweeper) PromoteOnce(ctx context.Context) int {
 		}
 	}
 	if total > 0 {
+		if s.cfg.Metrics != nil {
+			s.cfg.Metrics.RetriesPromoted(total)
+		}
 		s.log.Debug("promoted due retries", "count", total)
 		if s.cfg.Notifier != nil {
 			// Types are not tracked per promotion; "*" wakes one idle slot
@@ -155,13 +170,20 @@ func (s *Sweeper) SweepOnce(ctx context.Context) int {
 			}
 			break
 		}
+		counts := map[jobs.Status]int{}
 		for _, j := range batch {
+			counts[j.Outcome]++
 			attrs := []any{"job_id", j.ID, "type", j.Type, "lost_by", j.WorkerID, "attempt", j.Attempt,
 				"lease_expired_at", j.LeaseExpiredAt, "expired_for", time.Since(j.LeaseExpiredAt).Round(time.Millisecond).String()}
 			if j.Outcome == jobs.StatusFailed {
 				s.log.Error("job lost its lease and has no retries left, moved to dead-letter queue", attrs...)
 			} else {
 				s.log.Warn("recovered job with expired lease, will retry", attrs...)
+			}
+		}
+		if s.cfg.Metrics != nil {
+			for outcome, n := range counts {
+				s.cfg.Metrics.LeasesRecovered(outcome, n)
 			}
 		}
 		total += len(batch)
@@ -177,6 +199,9 @@ func (s *Sweeper) SweepOnce(ctx context.Context) int {
 		}
 		for _, id := range dead {
 			s.log.Warn("worker stopped heartbeating, marked dead", "dead_worker", id)
+		}
+		if len(dead) > 0 && s.cfg.Metrics != nil {
+			s.cfg.Metrics.WorkersMarkedDead(len(dead))
 		}
 	}
 	return total

@@ -25,8 +25,9 @@ internal/api/     HTTP handlers
 internal/scheduler/ Scheduling policy definitions (fifo, priority, aging)
 internal/recovery/ Sweeper that requeues jobs with expired leases
 internal/coord/   Redis coordination: wake-ups, leader election, rate limits
+internal/metrics/ Prometheus metrics: HTTP, worker events, queue state from PostgreSQL
 migrations/       SQL schema migrations (from Phase 2)
-docker/           docker-compose for local infrastructure
+docker/           docker-compose, Prometheus config and alert rules, Grafana dashboard
 config/           Example configuration files
 ```
 
@@ -38,7 +39,7 @@ config/           Example configuration files
 ## Running locally
 
 ```bash
-# 1. Start PostgreSQL
+# 1. Start PostgreSQL, Redis, Prometheus and Grafana
 docker compose -f docker/docker-compose.yml up -d
 
 # 2. Apply database migrations
@@ -47,8 +48,11 @@ go run ./cmd/migrate
 # 3. Run the API (defaults match the compose file)
 go run ./cmd/api
 
-# 4. In another terminal, run a worker
+# 4. In another terminal, run a worker (metrics on :9101)
 go run ./cmd/worker
+#    More workers on the same machine need their own metrics port; Prometheus
+#    scrapes :9101-:9103:
+FORGEFLOW_WORKER_METRICS_ADDR=:9102 go run ./cmd/worker
 
 # 5. Health checks
 curl -s localhost:8080/livez    # {"status":"ok"}
@@ -207,6 +211,50 @@ curl -s -X POST localhost:8080/jobs -d '{"type":"sleep","payload":{"duration_ms"
 
 Configuration is read from `FORGEFLOW_*` environment variables; see
 [config/forgeflow.env.example](config/forgeflow.env.example).
+
+## Monitoring
+
+| What | Where |
+|---|---|
+| Grafana dashboard "ForgeFlow" | http://localhost:3000 (anonymous view; admin/admin to edit) |
+| Prometheus, alerts | http://localhost:9090, http://localhost:9090/alerts |
+| API metrics | http://localhost:8080/metrics |
+| Worker metrics | http://localhost:9101/metrics (`FORGEFLOW_WORKER_METRICS_ADDR`, `off` to disable) |
+
+Two kinds of metric, from two places:
+
+- **Events** (a job started, finished, waited, failed) are counted by the
+  worker where they happen: `forgeflow_jobs_started_total`,
+  `forgeflow_jobs_finished_total{outcome}`, `forgeflow_job_execution_seconds`,
+  `forgeflow_job_queue_wait_seconds`, `forgeflow_worker_busy_slots`, lease
+  recoveries, retries promoted, rate-limited claims.
+- **State** (how many jobs are pending right now) is read from PostgreSQL, the
+  source of truth, by the API on each scrape: `forgeflow_jobs{status,type}`,
+  `forgeflow_jobs_oldest_seconds`, `forgeflow_workflows`. Only live statuses
+  are counted, so the query's cost follows the queue, not the job history.
+
+The questions from the project brief, in PromQL:
+
+| Question | PromQL |
+|---|---|
+| How many jobs are pending / running / failed? | `max without (instance) (forgeflow_jobs)` |
+| Which workers are busy or free? | `forgeflow_worker_busy_slots * on (instance) group_left (worker_id) forgeflow_worker_info` |
+| Average execution time | `sum by (type) (rate(forgeflow_job_execution_seconds_sum[5m])) / sum by (type) (rate(forgeflow_job_execution_seconds_count[5m]))` |
+| Throughput | `sum by (outcome) (rate(forgeflow_jobs_finished_total[5m]))` |
+| Queue waiting time (p95) | `histogram_quantile(0.95, sum(rate(forgeflow_job_queue_wait_seconds[5m])))` |
+| Success rate | `sum(rate(forgeflow_jobs_finished_total{outcome="succeeded"}[5m])) / sum(rate(forgeflow_jobs_finished_total[5m]))` |
+| Retry rate | `sum(rate(forgeflow_jobs_finished_total{outcome="retry"}[5m])) / sum(rate(forgeflow_jobs_finished_total[5m]))` |
+| Worker utilization | `sum(forgeflow_worker_busy_slots) / sum(forgeflow_worker_slots)` |
+| Queue depth | `max without (instance) (forgeflow_jobs{status="pending"})` |
+
+Histograms are exported as Prometheus native histograms (quantiles within
+about 10%) and as classic buckets. Alert rules live in
+[docker/prometheus/rules.yml](docker/prometheus/rules.yml) and are unit-tested:
+
+```bash
+docker run --rm -v $PWD/docker/prometheus:/etc/prometheus:ro --entrypoint promtool \
+  prom/prometheus:v3.5.0 test rules /etc/prometheus/rules_test.yml
+```
 
 ## Tests
 

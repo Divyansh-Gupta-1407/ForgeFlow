@@ -35,7 +35,8 @@ type fakeStore struct {
 	permanent map[uuid.UUID]bool
 	released  []uuid.UUID
 
-	completeErrs int // fail this many Complete calls first (transient)
+	completeErrs int  // fail this many Complete calls first (transient)
+	retryable    bool // Fail of a non-permanent error reports 'retrying' (default: dead-lettered)
 	// releases: job types Complete reports as released by each job's
 	// success (workflow dependents).
 	releases      map[uuid.UUID][]string
@@ -113,6 +114,9 @@ func (f *fakeStore) Fail(_ context.Context, h jobs.LeaseHold, _ string, fl jobs.
 	defer f.mu.Unlock()
 	f.failed[h.JobID] = fl.Reason
 	f.permanent[h.JobID] = fl.Permanent
+	if f.retryable && !fl.Permanent {
+		return jobs.FailOutcome{Status: jobs.StatusRetrying, FailureCount: 1, MaxAttempts: 3}, nil
+	}
 	return jobs.FailOutcome{Status: jobs.StatusFailed, FailureCount: 1, MaxAttempts: 1}, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -36,6 +37,11 @@ const maxErrorBytes = 4 << 10
 // The UPDATE and the lock happen in one statement, so the lock is held for
 // microseconds, not for the duration of the job.
 //
+// The claimed job's QueueWait is now() - updated_at as of the pick: every
+// transition into 'pending' (create, retry promotion, DLQ replay, workflow
+// release, graceful release) sets updated_at, and nothing else touches a
+// pending row, so updated_at is the moment it became claimable.
+//
 // Under contention, SKIP LOCKED means "the best job nobody else is claiming
 // right now", so concurrent claims are only approximately in policy order.
 // That is inherent to parallel dequeueing, not specific to ForgeFlow.
@@ -54,14 +60,18 @@ func (s *JobStore) Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.
 	// attempt = attempt + 1 issues this claim's fencing token. The lease is
 	// computed from the database clock, like every lease comparison.
 	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
-		UPDATE jobs
+		WITH picked AS (%s)
+		UPDATE jobs j
 		SET status = 'running', worker_id = $1, started_at = now(), updated_at = now(),
-		    attempt = attempt + 1,
+		    attempt = j.attempt + 1,
 		    lease_expires_at = now() + make_interval(secs => $%d)
-		WHERE id = (%s)
-		RETURNING %s`, leaseParam, pick, jobColumns),
+		FROM picked p
+		WHERE j.id = p.id
+		RETURNING %s, extract(epoch FROM now() - p.updated_at)::float8`, pick, leaseParam, prefixed("j.", jobColumns)),
 		args...)
-	j, err := scanJob(row)
+	var waited float64
+	j, err := scanJob(row, &waited)
+	j.QueueWait = time.Duration(waited * float64(time.Second))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return jobs.Job{}, false, nil
 	}
@@ -71,7 +81,8 @@ func (s *JobStore) Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.
 	return j, true, nil
 }
 
-// pickQuery returns the subquery that selects and locks the next job's id.
+// pickQuery returns the subquery that selects and locks the next job, as
+// (id, updated_at).
 // $1 is the worker id and $2 the job types; extra parameters start at $3.
 // The SQL text is fixed per policy (no user input is interpolated), so each
 // variant becomes one cached prepared statement.
@@ -79,14 +90,14 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 	switch p.Kind {
 	case scheduler.FIFO:
 		// Walks jobs_status_id_idx (status, id) from the oldest id.
-		return `SELECT id FROM jobs
+		return `SELECT id, updated_at FROM jobs
 			WHERE status = 'pending' AND type = ANY($2)
 			ORDER BY id
 			LIMIT 1 FOR UPDATE SKIP LOCKED`, nil, nil
 
 	case scheduler.Priority:
 		// Walks jobs_pending_priority_idx (priority DESC, created_at, id).
-		return `SELECT id FROM jobs
+		return `SELECT id, updated_at FROM jobs
 			WHERE status = 'pending' AND type = ANY($2)
 			ORDER BY priority DESC, created_at, id
 			LIMIT 1 FOR UPDATE SKIP LOCKED`, nil, nil
@@ -102,10 +113,10 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 		// FOR UPDATE SKIP LOCKED inside the LATERAL locks each level's
 		// candidate; the losers are unlocked when this statement commits,
 		// a few microseconds later.
-		return fmt.Sprintf(`SELECT h.id
+		return fmt.Sprintf(`SELECT h.id, h.updated_at
 			FROM generate_series(%d, %d) AS lvl(p)
 			CROSS JOIN LATERAL (
-				SELECT id, created_at FROM jobs
+				SELECT id, created_at, updated_at FROM jobs
 				WHERE status = 'pending' AND priority = lvl.p AND type = ANY($2)
 				ORDER BY created_at, id
 				LIMIT 1 FOR UPDATE SKIP LOCKED

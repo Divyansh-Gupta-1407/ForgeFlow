@@ -1,0 +1,104 @@
+# Unit tests for rules.yml, run with:
+#   docker run --rm -v "$PWD/docker/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /etc/prometheus/rules_test.yml
+rule_files:
+  - rules.yml
+evaluation_interval: 15s
+
+tests:
+  # Backlog: fires only once the oldest pending job is old for 2 minutes;
+  # a young queue (100s) never fires. Two API replicas report the same value
+  # (max, not sum).
+  - interval: 1m
+    input_series:
+      - series: 'forgeflow_jobs_oldest_seconds{status="pending",type="report",instance="api-1"}'
+        values: '100 400 460 520 580'
+      - series: 'forgeflow_jobs_oldest_seconds{status="pending",type="report",instance="api-2"}'
+        values: '100 400 460 520 580'
+      - series: 'forgeflow_jobs_oldest_seconds{status="pending",type="email",instance="api-1"}'
+        values: '100 100 100 100 100'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ForgeFlowQueueBacklog
+        exp_alerts: [] # over 300s, but not for 2m yet
+      - eval_time: 4m
+        alertname: ForgeFlowQueueBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, type: report}
+            exp_annotations:
+              summary: 'Oldest pending report job has waited 9m 40s.'
+
+  # Dead letters from either path count; no new dead letters, no alert.
+  - interval: 1m
+    input_series:
+      - series: 'forgeflow_jobs_finished_total{outcome="dead_lettered",type="report",instance="w1"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'forgeflow_leases_recovered_total{outcome="dead_lettered",instance="w2"}'
+        values: '0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ForgeFlowDeadLetters
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ForgeFlowDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: 'About 2 jobs were dead-lettered in the last 10 minutes (GET /jobs?status=failed).'
+      - eval_time: 20m
+        alertname: ForgeFlowDeadLetters
+        exp_alerts: [] # both are older than the 10m window
+
+  # Maintenance: workers up but no leader -> critical; with a leader, fine.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="forgeflow-worker",instance="w1"}'
+        values: '1x10'
+      - series: 'forgeflow_maintenance_leader{instance="w1"}'
+        values: '1 1 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ForgeFlowNoMaintenanceLeader
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ForgeFlowNoMaintenanceLeader
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No worker runs maintenance (lease recovery, retry promotion).
+
+  # The API's queue query failing, and the API disappearing, both alert.
+  - interval: 30s
+    input_series:
+      - series: 'forgeflow_queue_stats_up{instance="api-1"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ForgeFlowQueueStatsUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: The API cannot read the queue from PostgreSQL (or the API is down).
+
+  # A pending type no worker handles alerts; a handled type does not, even
+  # with a backlog; when its worker comes up, the alert resolves.
+  - interval: 1m
+    input_series:
+      - series: 'forgeflow_jobs{status="pending",type="video.encode",instance="api-1"}'
+        values: '4x6'
+      - series: 'forgeflow_jobs{status="pending",type="email.send",instance="api-1"}'
+        values: '900x6'
+      - series: 'forgeflow_jobs_started_total{type="email.send",instance="w1"}'
+        values: '0x6'
+      - series: 'forgeflow_jobs_started_total{type="video.encode",instance="w2"}'
+        values: '_ _ _ _ 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ForgeFlowNoWorkerForType
+        exp_alerts:
+          - exp_labels: {severity: warning, type: video.encode}
+            exp_annotations:
+              summary: '4 pending video.encode jobs, but no running worker handles video.encode.'
+      - eval_time: 5m
+        alertname: ForgeFlowNoWorkerForType
+        exp_alerts: []

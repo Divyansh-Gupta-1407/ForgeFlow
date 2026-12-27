@@ -47,6 +47,10 @@ type jobHandlers struct {
 	store    JobStore
 	log      *slog.Logger
 	notifier Notifier // optional
+
+	// optional (WithMetrics)
+	metricsHandler http.Handler
+	instrument     func(http.Handler) http.Handler
 }
 
 // notify wakes idle workers for a job that just became claimable. Called

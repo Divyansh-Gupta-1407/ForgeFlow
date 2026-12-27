@@ -79,6 +79,11 @@ type Config struct {
 	// RateLimits caps how many jobs of a type start per period, fleet-wide.
 	// Needs Redis. Every worker must be given the same limits.
 	RateLimits []coord.RateLimit
+
+	// WorkerMetricsAddr is where a worker serves /metrics and /livez
+	// (Phase 10). The API serves /metrics on HTTPAddr instead. Each worker
+	// on one host needs its own port; "off" disables the listener.
+	WorkerMetricsAddr string
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -171,6 +176,11 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(cfg.RateLimits) > 0 && cfg.RedisURL == "" {
 		// Silently ignoring configured limits would be worse than refusing.
 		errs = append(errs, errors.New("FORGEFLOW_RATE_LIMITS needs FORGEFLOW_REDIS_URL"))
+	}
+
+	cfg.WorkerMetricsAddr = str(getenv, "FORGEFLOW_WORKER_METRICS_ADDR", ":9101")
+	if cfg.WorkerMetricsAddr == "off" {
+		cfg.WorkerMetricsAddr = ""
 	}
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {

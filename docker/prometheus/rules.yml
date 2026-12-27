@@ -1,0 +1,106 @@
+# Alerting rules (Phase 10): "make failures observable". Without
+# Alertmanager they show as firing in the Prometheus UI (/alerts) and on the
+# Grafana dashboard; routing them to a pager is a deployment concern.
+#
+# Queue gauges come from the API and are identical on every API replica, so
+# they are aggregated with max(), never sum().
+groups:
+  - name: forgeflow
+    rules:
+      - alert: ForgeFlowNoWorkers
+        expr: sum(up{job="forgeflow-worker"}) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: No worker is reachable; nothing is being executed.
+
+      - alert: ForgeFlowQueueBacklog
+        # Age of the oldest claimable job: the user-visible symptom of too few
+        # workers, a stuck type, or a rate limit set too low.
+        expr: max by (type) (forgeflow_jobs_oldest_seconds{status="pending"}) > 300
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Oldest pending {{ $labels.type }} job has waited {{ $value | humanizeDuration }}.'
+
+      - alert: ForgeFlowDeadLetters
+        # Jobs reach the DLQ two ways: their worker records the last failure,
+        # or the sweeper recovers a lease with no retries left.
+        expr: |
+          sum(increase(forgeflow_jobs_finished_total{outcome="dead_lettered"}[10m]))
+            + sum(increase(forgeflow_leases_recovered_total{outcome="dead_lettered"}[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'About {{ $value | printf "%.0f" }} jobs were dead-lettered in the last 10 minutes (GET /jobs?status=failed).'
+
+      - alert: ForgeFlowNoWorkerForType
+        # Pending jobs of a type that no running worker has a handler for
+        # wait forever, silently: nothing fails, nothing retries. Workers
+        # pre-create forgeflow_jobs_started_total for every type they handle.
+        expr: |
+          max by (type) (forgeflow_jobs{status="pending"}) > 0
+            unless on (type) group by (type) (forgeflow_jobs_started_total)
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $value | printf "%.0f" }} pending {{ $labels.type }} jobs, but no running worker handles {{ $labels.type }}.'
+
+      - alert: ForgeFlowHighFailureRate
+        expr: |
+          sum by (type) (rate(forgeflow_jobs_finished_total{outcome=~"retry|dead_lettered"}[5m]))
+            / sum by (type) (rate(forgeflow_jobs_finished_total[5m])) > 0.2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $value | humanizePercentage }} of {{ $labels.type }} executions are failing.'
+
+      - alert: ForgeFlowWorkerCrashes
+        # A recovered lease means a worker stopped renewing: crash, hang, OOM
+        # kill, network partition.
+        expr: sum(increase(forgeflow_leases_recovered_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'About {{ $value | printf "%.0f" }} jobs were recovered from expired leases in the last 10 minutes.'
+
+      - alert: ForgeFlowLostResults
+        # Executions whose result did not count: lease lost mid-run, write
+        # refused by fencing (a zombie worker), or not writable at all. Each
+        # is a job run more than once.
+        expr: sum by (outcome) (increase(forgeflow_jobs_finished_total{outcome=~"lease_lost|fenced|unrecorded"}[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'About {{ $value | printf "%.0f" }} executions ended {{ $labels.outcome }} in the last 10 minutes.'
+
+      - alert: ForgeFlowWorkersSaturated
+        expr: |
+          sum(forgeflow_worker_busy_slots) / sum(forgeflow_worker_slots) > 0.9
+            and on() max(forgeflow_jobs_oldest_seconds{status="pending"}) > 30
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Workers are over 90% busy and jobs are queueing; add workers or concurrency.
+
+      - alert: ForgeFlowNoMaintenanceLeader
+        # With Redis, exactly one worker sweeps; if none is leader, crashed
+        # workers' jobs are not recovered and retries are not promoted.
+        expr: sum(forgeflow_maintenance_leader) == 0 and on() sum(up{job="forgeflow-worker"}) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: No worker runs maintenance (lease recovery, retry promotion).
+
+      - alert: ForgeFlowQueueStatsUnavailable
+        expr: max(forgeflow_queue_stats_up) == 0 or absent(forgeflow_queue_stats_up)
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: The API cannot read the queue from PostgreSQL (or the API is down).
+
+      - alert: ForgeFlowDBPoolExhausted
+        expr: |
+          sum by (instance) (rate(forgeflow_db_pool_empty_acquires_total[5m]))
+            / sum by (instance) (rate(forgeflow_db_pool_acquires_total[5m])) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Over half of DB connection requests on {{ $labels.instance }} wait for a free connection.'

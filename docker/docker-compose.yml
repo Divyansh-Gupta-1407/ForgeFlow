@@ -2,8 +2,10 @@
 #
 # PostgreSQL is the source of truth (Phase 1). Redis (Phase 8) only
 # coordinates: wake-ups, leader election, rate limits; losing all of its data
-# loses no job. Prometheus and Grafana arrive in Phase 10, so that nothing
-# runs that the code does not use yet.
+# loses no job. Prometheus scrapes the API and workers, which run on the host
+# for now, and Grafana shows the ForgeFlow dashboard (Phase 10):
+#   http://localhost:9090  Prometheus (targets: /targets, alerts: /alerts)
+#   http://localhost:3000  Grafana    (dashboard "ForgeFlow"; admin/admin)
 #
 # Usage (from the repository root):
 #   docker compose -f docker/docker-compose.yml up -d
@@ -49,5 +51,53 @@ services:
       retries: 30
     restart: unless-stopped
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle # POST /-/reload after editing the config
+      # Native histograms: precise quantiles (see internal/metrics). Behind a
+      # feature flag in Prometheus 3.5.
+      - --enable-feature=native-histograms
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    # The ForgeFlow binaries run on the host; this name reaches it from
+    # inside the container on Linux too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin # development only
+      GF_AUTH_ANONYMOUS_ENABLED: "true" # view dashboards without logging in
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/forgeflow.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  promdata:
+  grafanadata:

@@ -10,16 +10,22 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
 	"forgeflow/internal/config"
 	"forgeflow/internal/coord"
+	"forgeflow/internal/metrics"
 	"forgeflow/internal/recovery"
 	"forgeflow/internal/storage"
 	"forgeflow/internal/worker"
@@ -99,12 +105,33 @@ func run() error {
 	if notifier != nil {
 		wcfg.Notifier = notifier
 	}
+
+	// Metrics (Phase 10): execution events, slots, maintenance, DB pool.
+	// Without Redis every worker runs maintenance, so each counts as leader.
+	isLeader := func() bool { return true }
+	if elector != nil {
+		isLeader = elector.IsLeader
+	}
+	reg := metrics.NewRegistry()
+	wm := metrics.NewWorker(reg, cfg.WorkerID, cfg.WorkerConcurrency, isLeader)
+	reg.MustRegister(metrics.NewPoolCollector(store))
+	wcfg.Observer = wm
+
 	p := worker.New(store, wcfg, log)
 	provider, err := newFakePaymentProvider(ctx, pool)
 	if err != nil {
 		return err
 	}
 	registerDemoHandlers(p, provider)
+	wm.InitTypes(p.Types())
+
+	if cfg.WorkerMetricsAddr != "" {
+		stopMetrics, err := serveMetrics(cfg.WorkerMetricsAddr, reg, log)
+		if err != nil {
+			return err
+		}
+		defer stopMetrics()
+	}
 
 	// Every worker also sweeps for jobs abandoned by dead workers. It stops
 	// as soon as shutdown begins: other workers keep sweeping.
@@ -113,6 +140,7 @@ func run() error {
 		WorkerStaleAfter: cfg.LeaseDuration,
 		Backoff:          cfg.RetryBackoff,
 		PromoteInterval:  cfg.RetryPromoteInterval,
+		Metrics:          wm,
 	}
 	if rdb != nil {
 		scfg.Leader, scfg.Notifier = elector, notifier
@@ -138,6 +166,32 @@ func run() error {
 	}
 	log.Info("worker stopped cleanly", "worker_id", cfg.WorkerID)
 	return nil
+}
+
+// serveMetrics serves /metrics and /livez on addr until the returned stop
+// function is called. The port is bound before returning, so a clash (two
+// workers on one host with the same port) fails startup with a clear error
+// instead of a worker that runs but cannot be monitored.
+func serveMetrics(addr string, reg *prometheus.Registry, log *slog.Logger) (stop func(), err error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("metrics listener on %s (set FORGEFLOW_WORKER_METRICS_ADDR to a free port, or \"off\"): %w", addr, err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler(reg))
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second}
+	go func() {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics server stopped", "err", err)
+		}
+	}()
+	log.Info("metrics listening", "addr", ln.Addr().String())
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
 }
 
 // generateWorkerID returns "hostname-pid-random". Hostname and pid make logs

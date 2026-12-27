@@ -13,7 +13,8 @@
 | 7. Idempotency & Execution Reliability | ✅ Complete (2026-12-27) |
 | 8. Redis Integration & Distributed Coordination | ✅ Complete (2026-12-27) |
 | 9. DAG-Based Workflow Orchestration | ✅ Complete (2026-12-27) |
-| 10. Monitoring & Observability | Not started; waiting for explicit go-ahead |
+| 10. Monitoring & Observability | ✅ Complete (2026-12-27) |
+| 11. Testing, Benchmarking & Optimization | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -25,8 +26,71 @@ FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL` / `FORGEFLOW_TEST_REDIS_URL`, the PostgreSQL / Redis integration tests are skipped.
-Test count at end of Phase 9: 92 unit + 54 PostgreSQL + 9 Redis integration (155 top-level tests, 217 with subtests), plus `BenchmarkClaimDecision`:
+Test count at end of Phase 10: 165 top-level tests (all pass with `-race`), plus 5 promtool alert-rule test groups (`docker/prometheus/rules_test.yml`, see README) and `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 10: Monitoring & Observability ✅
+
+### Where each metric comes from
+| Kind | Source | Metrics | Why there |
+|---|---|---|---|
+| Events | the worker that saw them (`internal/metrics/worker.go`, via `worker.Observer` and `recovery.Recorder`) | `forgeflow_jobs_started_total{type}`, `forgeflow_jobs_finished_total{type,outcome}` (succeeded / retry / dead_lettered / released / lease_lost / fenced / unrecorded), `forgeflow_job_execution_seconds{type,result}`, `forgeflow_job_queue_wait_seconds{type}`, `forgeflow_worker_busy_slots` / `_slots` / `_info{worker_id}`, `forgeflow_worker_claim_errors_total`, `forgeflow_rate_limited_claims_total`, `forgeflow_leases_recovered_total{outcome}`, `forgeflow_retries_promoted_total`, `forgeflow_workers_marked_dead_total`, `forgeflow_maintenance_leader` | only the process that ran the job knows how long it took and how it ended |
+| State | PostgreSQL, read by the API on each scrape (`internal/metrics/db.go`) | `forgeflow_jobs{status,type}`, `forgeflow_jobs_oldest_seconds{status,type}`, `forgeflow_workflows{status}`, `forgeflow_queue_stats_up`, `_duration_seconds`, `forgeflow_db_pool_*` | "how many are pending" is a fact about the database, not about any process; counting events would drift after every crash |
+| HTTP | API middleware (`internal/metrics/http.go`) | `forgeflow_http_requests_total{route,code}`, `forgeflow_http_request_duration_seconds{route}`, in-flight | `route` is the mux pattern (`GET /jobs/{id}`), never the raw path |
+
+Shipped with it: Prometheus v3.5.0 (scrapes every 5 s; 11 alert rules) and Grafana 12.1.0 (provisioned datasource and a 32-panel "ForgeFlow" dashboard), both in `docker/docker-compose.yml`.
+
+### Design evidence
+| Experiment | Result |
+|---|---|
+| Queue-state query, 1M succeeded + 100k pending jobs | counting every row: 264 ms; live statuses only (`status = ANY(...)`, indexed): **52 ms**. On the dev DB (~2k jobs) a scrape's query takes 7 ms |
+| Claim latency with the queue-wait CTE (alternating runs) | no measurable change (difference within ±0.4 ms noise) |
+| Queue wait, burst of 300 × 200 ms jobs, classic buckets only (each ~2.7× the last) | p95 2.77 s vs exact 1.54 s: **+80%** (linear interpolation inside one wide bucket). Offline simulation of other bucket layouts: still 14–54% off at p95 |
+| Same question, native histograms (factor 1.1), burst of 120 × 1 s jobs | exact p50 / p95 / p99 4.06 / 8.12 / 8.26 s; native 4.00 / 8.23 / 8.62 s (≤ 4%). Classic happened to be close here too, because these waits spread across several buckets |
+| Planted bug: queue wait measured from `created_at` | `TestClaimReportsQueueWait` fails (reports 1 h instead of 5 s; a released workflow job reports 1 h instead of ~0) |
+| Raising the backlog alert threshold from 300 to 600 in a copy | promtool rule test fails |
+
+### Evidence (real API + 3 supervised workers + Redis, Prometheus scraping)
+| Check | Prometheus | PostgreSQL |
+|---|---|---|
+| Executions finished, no crashes (raw counters) | succeeded 160, retry 40, dead_lettered 10; started 210 | 160 succeeded, 10 failed, 50 failed tries, 210 executions (`sum(attempt)`) |
+| Pending jobs, DLQ size (earlier run) | 7, 25 | 7, 25 |
+| Average execution of `sleep` 1 s jobs | 1.001 s | (handler sleeps 1 s) |
+| Utilization 4 s into a 120-job burst | 1.0; every worker 4/4 busy | 36 pending |
+| Leader | W1 = 1, others 0 | |
+| A worker crashed twice (`crash` job) | the crashed processes' counters restarted from 0; `forgeflow_leases_recovered_total` counts the recovery | job dead-lettered after 2 attempts |
+
+Alerts seen firing in these runs: `ForgeFlowDeadLetters`, `ForgeFlowWorkerCrashes`, `ForgeFlowHighFailureRate` (the `fail` and `flaky` demo types); `ForgeFlowNoWorkerForType` and `ForgeFlowQueueBacklog` flagged the old `email.send`, `report.build`, `video.encode` jobs in the dev DB, which no handler exists for.
+
+### Acceptance criteria
+- [x] How many jobs are pending / running / failed: `forgeflow_jobs{status,type}`, read from PostgreSQL; matched the database in the end-to-end run
+- [x] Which workers are busy or free: `forgeflow_worker_busy_slots` per worker, joined to worker IDs through `forgeflow_worker_info`
+- [x] Average execution time: exact, from `_sum / _count`; quantiles from native histograms
+- [x] Throughput, queue waiting time, execution latency, success rate, retry rate, worker utilization, queue depth: metrics, PromQL in the README, and dashboard panels
+- [x] Prometheus scrapes the API and workers; Grafana dashboard provisioned from files in the repository
+- [x] Failures are observable: dead letters, crashes, results lost to fencing, missing leader, stats query down, no worker for a type, pool exhaustion, backlog; each has an alert, and the alert rules have promtool tests
+- [x] A down database does not break `/metrics`: queue series are dropped and `forgeflow_queue_stats_up` becomes 0 (`TestQueueCollectorDatabaseDown`)
+- [x] Bounded label cardinality: route patterns, not paths; at most 50 job types from the database (the rest summed into `_other`); worker types come from registered handlers
+- [x] All tests pass with `-race`
+
+### Design decisions
+- **The database answers "how many", events answer "how fast".** Event counters live in the process that saw the event. Queue state comes from one query on PostgreSQL, the source of truth, so it is right even after crashes.
+- **Queue state is collected on scrape**, with a 5 s timeout and a REPEATABLE READ snapshot (so the counts agree with each other), and only by the API. Every API replica exports the same numbers; queries use `max without (instance)`.
+- **Queue wait is measured on the database clock, from the moment the job became claimable** (`updated_at`), not from submission. A retried job's backoff and a workflow job's wait for its parents are not queue time. This also fixed the `queue_wait` log field, which used `created_at`.
+- **Every outcome is a label value of one counter**, not a separate metric. Success and retry rates are one division, and "results lost" (`lease_lost`, `fenced`, `unrecorded`) is visible next to them.
+- **Series are created at 0 at startup** for every registered type and outcome, so `rate()` and `increase()` see the first event, and the no-worker-for-type alert can tell which types a worker handles.
+- **Native histograms, keeping classic buckets.** Native buckets adapt to the data (factor 1.1, ≤ 160 buckets), so quantiles stay accurate without guessing a range; classic buckets and `_sum`/`_count` keep working with any scraper. Prometheus needs `--enable-feature=native-histograms` (set in compose).
+- **Workers bind their metrics port at startup and fail loudly if it is taken**, rather than running unobserved.
+
+### Known limitations
+- `/metrics` is unauthenticated on the API port (like the rest of the API; Phase 12).
+- A worker that crashes loses events counted since its last scrape (up to 5 s); `rate()` handles the counter reset itself.
+- Gauges are up to one scrape interval old (in one sample, Prometheus showed 72 pending while PostgreSQL already had 36).
+- Scrape targets are static host ports (`:8080`, `:9101`-`:9103`); service discovery comes with containerization (Phase 12).
+- No tracing, no Alertmanager (alerts are visible in Prometheus and Grafana but not sent anywhere), no log aggregation.
+- Quantiles remain estimates (within about 10% with native histograms); averages are exact.
 
 ---
 

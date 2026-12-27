@@ -93,8 +93,12 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Errorf("schema_migrations rows = %d, want 1", n)
+	migs, err := loadMigrations(migrations.FS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(migs) {
+		t.Errorf("schema_migrations rows = %d, want %d (one per migration file)", n, len(migs))
 	}
 }
 
@@ -194,7 +198,7 @@ func TestListNewestFirstWithPagination(t *testing.T) {
 		ids = append(ids, j.ID)
 	}
 	// Mark one job as running directly; Phase 2 has no API for that.
-	if _, err := pool.Exec(ctx, "UPDATE jobs SET status='running' WHERE id=$1", ids[3]); err != nil {
+	if _, err := pool.Exec(ctx, "UPDATE jobs SET status='running', worker_id='w1', started_at=now() WHERE id=$1", ids[3]); err != nil {
 		t.Fatal(err)
 	}
 

@@ -1,12 +1,15 @@
-// Command worker runs a ForgeFlow worker process.
+// Command worker runs a ForgeFlow worker process: a pool of goroutines that
+// claim pending jobs from PostgreSQL and execute them.
 //
-// Phase 1 scope: the process boots, connects to PostgreSQL, and shuts down
-// cleanly on a signal. It does NOT claim or execute jobs yet; the execution
-// loop is built in Phase 3.
+// Run as many worker processes as you like, on as many machines as you like;
+// the atomic claim (FOR UPDATE SKIP LOCKED) keeps them from running the same
+// job concurrently.
 package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,6 +18,7 @@ import (
 
 	"forgeflow/internal/config"
 	"forgeflow/internal/storage"
+	"forgeflow/internal/worker"
 )
 
 func main() {
@@ -28,6 +32,9 @@ func run() error {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
+	if cfg.WorkerID == "" {
+		cfg.WorkerID = generateWorkerID()
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})).
 		With("service", "worker")
@@ -43,8 +50,34 @@ func run() error {
 	}
 	defer pool.Close()
 
-	log.Info("worker started; idle until the execution loop is added in Phase 3")
-	<-ctx.Done()
-	log.Info("shutdown signal received, worker stopped cleanly")
+	p := worker.New(storage.NewJobStore(pool), worker.Config{
+		WorkerID:        cfg.WorkerID,
+		Concurrency:     cfg.WorkerConcurrency,
+		PollInterval:    cfg.WorkerPollInterval,
+		MaxPollInterval: cfg.WorkerMaxPollInterval,
+		JobTimeout:      cfg.JobTimeout,
+		DrainTimeout:    cfg.ShutdownTimeout,
+	}, log)
+	registerDemoHandlers(p)
+
+	// Run blocks until ctx is cancelled (SIGINT/SIGTERM) and in-flight jobs
+	// have drained or been released.
+	if err := p.Run(ctx); err != nil {
+		return err
+	}
+	log.Info("worker stopped cleanly", "worker_id", cfg.WorkerID)
 	return nil
+}
+
+// generateWorkerID returns "hostname-pid-random". Hostname and pid make logs
+// and the jobs.worker_id column readable ("which box ran this?"); the random
+// suffix keeps IDs unique when a restarted container reuses the same pid.
+func generateWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown"
+	}
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b))
 }

@@ -18,10 +18,11 @@ cmd/api/          HTTP API server binary
 cmd/worker/       Worker process binary
 cmd/migrate/      Applies database migrations
 internal/jobs/    Job domain model and validation
+internal/worker/  Execution engine: worker pool, claim/execute/record loop
 internal/config/  Environment-based configuration
 internal/storage/ PostgreSQL access (the only package that imports pgx)
 internal/api/     HTTP handlers
-internal/...      jobs, scheduler, worker, recovery (later phases)
+internal/...      scheduler, recovery (later phases)
 migrations/       SQL schema migrations (from Phase 2)
 docker/           docker-compose for local infrastructure
 config/           Example configuration files
@@ -63,6 +64,25 @@ curl -s localhost:8080/jobs/<id>
 
 # List jobs, newest first; pass next_cursor back as ?before= for the next page
 curl -s 'localhost:8080/jobs?status=pending&limit=20'
+```
+
+## Workers
+
+`cmd/worker` runs `FORGEFLOW_WORKER_CONCURRENCY` jobs at once. Start as many
+worker processes as you like; each job is claimed by exactly one of them.
+
+Demo job types registered by the worker:
+
+| type | payload | behaviour |
+|---|---|---|
+| `noop` | – | succeeds immediately |
+| `sleep` | `{"duration_ms": 2000}` | succeeds after the delay |
+| `fail` | `{"message": "..."}` | fails with the message |
+| `panic` | – | panics (recovered; job marked failed) |
+
+```bash
+FORGEFLOW_WORKER_ID=worker-A go run ./cmd/worker
+curl -s -X POST localhost:8080/jobs -d '{"type":"sleep","payload":{"duration_ms":1000}}'
 ```
 
 Configuration is read from `FORGEFLOW_*` environment variables; see

@@ -6,7 +6,8 @@
 |---|---|
 | 1. Development Environment & Project Setup | ✅ Complete (2026-12-18) |
 | 2. Job Management API | ✅ Complete (2026-12-18) |
-| 3. Job Execution Engine | Not started; waiting for explicit go-ahead |
+| 3. Job Execution Engine | ✅ Complete (2026-12-26) |
+| 4. Job Scheduling Engine | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -17,6 +18,61 @@ FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forge
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
+Test count at end of Phase 3: 28 unit + 16 PostgreSQL integration (44 total).
+
+---
+
+## Phase 3: Job Execution Engine ✅
+
+### How it works
+```
+worker process (cmd/worker)            PostgreSQL
+ ├─ slot 0 ─┐
+ ├─ slot 1 ─┼─ Claim ── UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED) ─▶ pending → running
+ ├─ slot 2 ─┤   │
+ └─ slot 3 ─┘   ├─ run handler (timeout, panic recovery)
+                └─ Complete / Fail / Release ── WHERE id=$1 AND status='running' AND worker_id=$me
+```
+
+### Evidence for the claim query (20 claimers, 200 jobs)
+| Query | Duplicate claims | Time with lock held 5 ms |
+|---|---|---|
+| no lock | ~265 (every run) | – |
+| `FOR UPDATE` | 0 | 2.14 s (workers queue on one lock) |
+| `FOR UPDATE SKIP LOCKED` | 0 | 0.63 s (limited by 4-connection test pool) |
+
+### Acceptance criteria
+- [x] Migration 0002: `worker_id`, `started_at`, `finished_at`, `last_error` + CHECK constraints
+- [x] Atomic claim with `FOR UPDATE SKIP LOCKED`; FIFO by id; only registered types
+- [x] 20 concurrent claimers × 300 jobs: every job claimed exactly once (integration test)
+- [x] Ownership-guarded Complete/Fail/Release; late or foreign updates get `ErrNotOwner`
+- [x] Worker pool with configurable concurrency; peak concurrency equals the limit (unit test)
+- [x] Handler errors, panics and timeouts mark the job failed with `last_error`
+- [x] Idle polling backs off exponentially (500 ms → 5 s); claim errors don't stop the loop
+- [x] Graceful shutdown: stop claiming → drain → cancel and release after timeout
+- [x] E2E: 2 worker processes, 227 jobs, 0 duplicate executions, ~50/50 split
+- [x] Real-process checks: drain (A), forced release (B), kill -9 (C)
+- [x] `go vet` and `go test -race` pass
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Claim vs. execute | claim in a one-statement transaction; execute outside it | Long transactions would hold a connection per job, hold locks and block VACUUM |
+| Completion guard | `WHERE status='running' AND worker_id=$me` | A stale worker can't overwrite another worker's result; Phase 5 adds lease fencing |
+| Shutdown context | claims and outcome writes ignore SIGTERM, with their own timeout | Avoids the "committed, but the client saw a cancel" ambiguous outcome |
+| Forced-shutdown result | release to `pending`, not `failed` | The job didn't fail; the worker left |
+| Unknown types | workers claim only types they handle | Lets specialised worker fleets share one table |
+| Wake-up mechanism | polling with exponential backoff | Simple and robust; LISTEN/NOTIFY or Redis can come in Phase 8 |
+| Panics | recovered per job, stack logged, `panic: …` stored | One bad handler mustn't crash the process and its other jobs |
+
+### Known limitations (handled by later phases)
+- **A crashed worker's job stays `running` forever** (seen in scenario C). Phase 5 adds leases, heartbeats and a recovery sweep. One such row (`type=sleep`, `worker_id=doomed`) was left in the dev database for Phase 5 to recover.
+- A released or recovered job runs again: **at-least-once**. Handlers with side effects need Phase 7 idempotency.
+- No retries: one failure is final (Phase 6).
+- FIFO only; no priority (Phase 4).
+- Handlers that ignore `ctx` can't be stopped (a Go limitation); Run reports them after the drain.
+- One claim per job (one DB round trip each); batch claiming is an optimisation for Phase 11.
+- Idle slots poll without jitter; with many processes their polls can line up.
 
 ---
 

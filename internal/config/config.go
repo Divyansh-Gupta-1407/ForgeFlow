@@ -29,6 +29,21 @@ type Config struct {
 	ShutdownTimeout time.Duration
 
 	LogLevel slog.Level
+
+	// Worker settings (used by cmd/worker).
+	//
+	// WorkerID names this worker process in jobs.worker_id. Empty means
+	// "generate one" (hostname-pid-random); set it explicitly for stable
+	// names, e.g. a Kubernetes pod name.
+	WorkerID string
+	// WorkerConcurrency is how many jobs one worker process runs at once.
+	WorkerConcurrency int
+	// WorkerPollInterval is the first wait after finding the queue empty;
+	// it doubles on each further empty poll up to WorkerMaxPollInterval.
+	WorkerPollInterval    time.Duration
+	WorkerMaxPollInterval time.Duration
+	// JobTimeout bounds one job execution.
+	JobTimeout time.Duration
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -54,6 +69,26 @@ func Load(getenv func(string) string) (Config, error) {
 	errs = append(errs, err)
 
 	cfg.ShutdownTimeout, err = duration(getenv, "FORGEFLOW_SHUTDOWN_TIMEOUT", 15*time.Second)
+	errs = append(errs, err)
+
+	cfg.WorkerID = str(getenv, "FORGEFLOW_WORKER_ID", "")
+
+	cfg.WorkerConcurrency, err = integer(getenv, "FORGEFLOW_WORKER_CONCURRENCY", 4)
+	errs = append(errs, err)
+	if err == nil && (cfg.WorkerConcurrency < 1 || cfg.WorkerConcurrency > 256) {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_WORKER_CONCURRENCY must be between 1 and 256, got %d", cfg.WorkerConcurrency))
+	}
+
+	cfg.WorkerPollInterval, err = duration(getenv, "FORGEFLOW_WORKER_POLL_INTERVAL", 500*time.Millisecond)
+	errs = append(errs, err)
+	cfg.WorkerMaxPollInterval, err = duration(getenv, "FORGEFLOW_WORKER_MAX_POLL_INTERVAL", 5*time.Second)
+	errs = append(errs, err)
+	if cfg.WorkerMaxPollInterval < cfg.WorkerPollInterval {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_WORKER_MAX_POLL_INTERVAL (%s) must be >= FORGEFLOW_WORKER_POLL_INTERVAL (%s)",
+			cfg.WorkerMaxPollInterval, cfg.WorkerPollInterval))
+	}
+
+	cfg.JobTimeout, err = duration(getenv, "FORGEFLOW_JOB_TIMEOUT", 5*time.Minute)
 	errs = append(errs, err)
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {

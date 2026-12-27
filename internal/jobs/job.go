@@ -20,8 +20,10 @@ import (
 //	pending ──claim──▶ running ──▶ succeeded
 //	                      └──────▶ failed
 //
-// Phase 2 only ever creates pending jobs. Transitions are implemented by the
-// execution engine (Phase 3); retries and dead-lettering (Phase 6) extend it.
+//	running ──release (graceful shutdown)──▶ pending
+//
+// The API creates pending jobs; workers (internal/worker) perform the other
+// transitions. Retries and dead-lettering (Phase 6) extend this machine.
 type Status string
 
 const (
@@ -48,6 +50,12 @@ type Job struct {
 	Status    Status          `json:"status"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
+
+	// Execution fields (Phase 3). Nil until the job is first claimed.
+	WorkerID   *string    `json:"worker_id,omitempty"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	LastError  *string    `json:"last_error,omitempty"`
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an
@@ -61,6 +69,12 @@ var typePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
 
 // ErrNotFound is returned by stores when a job id does not exist.
 var ErrNotFound = errors.New("job not found")
+
+// ErrNotOwner is returned when a worker tries to finish or release a job it
+// no longer owns: the job is not running, or is running under another
+// worker. The caller must not retry the update; the row belongs to someone
+// else now.
+var ErrNotOwner = errors.New("job is not running under this worker")
 
 // ValidationError describes why a submission was rejected. It names the
 // offending field so API clients can show precise feedback.

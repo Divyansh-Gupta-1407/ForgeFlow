@@ -31,6 +31,40 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %s, want INFO", cfg.LogLevel)
 	}
+	if cfg.WorkerID != "" || cfg.WorkerConcurrency != 4 || cfg.WorkerPollInterval != 500*time.Millisecond ||
+		cfg.WorkerMaxPollInterval != 5*time.Second || cfg.JobTimeout != 5*time.Minute {
+		t.Errorf("worker defaults wrong: %+v", cfg)
+	}
+}
+
+func TestLoadWorkerSettings(t *testing.T) {
+	cfg, err := Load(env(map[string]string{
+		"FORGEFLOW_WORKER_ID":                "pod-7",
+		"FORGEFLOW_WORKER_CONCURRENCY":       "16",
+		"FORGEFLOW_WORKER_POLL_INTERVAL":     "100ms",
+		"FORGEFLOW_WORKER_MAX_POLL_INTERVAL": "2s",
+		"FORGEFLOW_JOB_TIMEOUT":              "30s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WorkerID != "pod-7" || cfg.WorkerConcurrency != 16 || cfg.WorkerPollInterval != 100*time.Millisecond ||
+		cfg.WorkerMaxPollInterval != 2*time.Second || cfg.JobTimeout != 30*time.Second {
+		t.Errorf("worker overrides not applied: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsBadWorkerSettings(t *testing.T) {
+	for name, e := range map[string]map[string]string{
+		"zero concurrency":       {"FORGEFLOW_WORKER_CONCURRENCY": "0"},
+		"huge concurrency":       {"FORGEFLOW_WORKER_CONCURRENCY": "1000"},
+		"max below base poll":    {"FORGEFLOW_WORKER_POLL_INTERVAL": "2s", "FORGEFLOW_WORKER_MAX_POLL_INTERVAL": "1s"},
+		"non-positive job limit": {"FORGEFLOW_JOB_TIMEOUT": "0s"},
+	} {
+		if _, err := Load(env(e)); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {

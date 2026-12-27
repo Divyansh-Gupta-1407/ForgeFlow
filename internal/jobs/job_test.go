@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewValid(t *testing.T) {
@@ -101,6 +102,44 @@ func TestNewPriority(t *testing.T) {
 		var ve *ValidationError
 		if !errors.As(err, &ve) || ve.Field != "priority" {
 			t.Errorf("priority %d: err = %v, want priority ValidationError", p, err)
+		}
+	}
+}
+
+func TestSetMaxAttempts(t *testing.T) {
+	j, _ := New("noop", nil, DefaultPriority)
+	if j.MaxAttempts != DefaultMaxAttempts {
+		t.Errorf("default max_attempts = %d, want %d", j.MaxAttempts, DefaultMaxAttempts)
+	}
+	for _, n := range []int{MinMaxAttempts, 10, MaxMaxAttempts} {
+		if err := j.SetMaxAttempts(n); err != nil || j.MaxAttempts != n {
+			t.Errorf("SetMaxAttempts(%d): %v, got %d", n, err, j.MaxAttempts)
+		}
+	}
+	for _, n := range []int{0, -1, 26} {
+		var ve *ValidationError
+		if err := j.SetMaxAttempts(n); !errors.As(err, &ve) || ve.Field != "max_attempts" {
+			t.Errorf("SetMaxAttempts(%d): err = %v", n, err)
+		}
+	}
+}
+
+func TestBackoffRange(t *testing.T) {
+	b := Backoff{Base: 2 * time.Second, Max: time.Minute}
+	for _, tc := range []struct {
+		n      int
+		lo, hi time.Duration
+	}{
+		{1, time.Second, 2 * time.Second},
+		{2, 2 * time.Second, 4 * time.Second},
+		{3, 4 * time.Second, 8 * time.Second},
+		{5, 16 * time.Second, 32 * time.Second},
+		{6, 30 * time.Second, time.Minute}, // 64s capped to 60s
+		{25, 30 * time.Second, time.Minute},
+	} {
+		lo, hi := b.Range(tc.n)
+		if lo != tc.lo || hi != tc.hi {
+			t.Errorf("Range(%d) = [%s, %s], want [%s, %s]", tc.n, lo, hi, tc.lo, tc.hi)
 		}
 	}
 }

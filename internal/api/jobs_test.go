@@ -28,6 +28,24 @@ type fakeStore struct {
 	workers []jobs.Worker
 }
 
+func (f *fakeStore) RequeueFailed(_ context.Context, id uuid.UUID) (jobs.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return jobs.Job{}, f.err
+	}
+	j, ok := f.jobs[id]
+	if !ok {
+		return jobs.Job{}, jobs.ErrNotFound
+	}
+	if j.Status != jobs.StatusFailed {
+		return jobs.Job{}, jobs.ErrNotRetryable
+	}
+	j.Status, j.FailureCount = jobs.StatusPending, 0
+	f.jobs[id] = j
+	return j, nil
+}
+
 func (f *fakeStore) ListWorkers(context.Context, int) ([]jobs.Worker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -140,6 +158,8 @@ func TestSubmitJobRejects(t *testing.T) {
 		{"priority too high", `{"type":"noop","priority":10}`, 422, "validation_failed"},
 		{"priority negative", `{"type":"noop","priority":-1}`, 422, "validation_failed"},
 		{"priority not integer", `{"type":"noop","priority":2.5}`, 400, "invalid_json"},
+		{"max_attempts zero", `{"type":"noop","max_attempts":0}`, 422, "validation_failed"},
+		{"max_attempts too high", `{"type":"noop","max_attempts":26}`, 422, "validation_failed"},
 		{"body too large", big, 413, "body_too_large"},
 	}
 	for _, tt := range tests {
@@ -303,5 +323,61 @@ func TestListWorkers(t *testing.T) {
 	// A dead worker offers no capacity, whatever its counters say.
 	if w := got["w-dead"]; w.Busy || w.FreeSlots != 0 {
 		t.Errorf("w-dead = %+v, want no free slots and not busy", w)
+	}
+}
+
+func TestSubmitJobMaxAttempts(t *testing.T) {
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet)
+	for body, want := range map[string]int{
+		`{"type":"noop"}`:                   jobs.DefaultMaxAttempts,
+		`{"type":"noop","max_attempts":1}`:  1,
+		`{"type":"noop","max_attempts":25}`: 25,
+	} {
+		rec := do(h, "POST", "/jobs", body)
+		var got jobs.Job
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 202 {
+			t.Fatalf("%s: status %d body %s", body, rec.Code, rec.Body)
+		}
+		if got.MaxAttempts != want {
+			t.Errorf("%s: max_attempts = %d, want %d", body, got.MaxAttempts, want)
+		}
+	}
+}
+
+func TestRetryEndpoint(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+	dead, _ := jobs.New("noop", nil, jobs.DefaultPriority)
+	dead.Status, dead.FailureCount = jobs.StatusFailed, 3
+	running, _ := jobs.New("noop", nil, jobs.DefaultPriority)
+	running.Status = jobs.StatusRunning
+	store.jobs[dead.ID], store.jobs[running.ID] = dead, running
+
+	rec := do(h, "POST", "/jobs/"+dead.ID.String()+"/retry", "")
+	var got jobs.Job
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if rec.Code != 202 || got.Status != jobs.StatusPending || got.FailureCount != 0 {
+		t.Errorf("replay failed job: status %d job %+v", rec.Code, got)
+	}
+	for target, want := range map[string][2]any{
+		"/jobs/" + running.ID.String() + "/retry":              {409, "not_retryable"},
+		"/jobs/" + uuid.Must(uuid.NewV7()).String() + "/retry": {404, "not_found"},
+		"/jobs/nope/retry": {400, "invalid_id"},
+	} {
+		rec := do(h, "POST", target, "")
+		if rec.Code != want[0] || errorCode(t, rec) != want[1] {
+			t.Errorf("%s: %d %s, want %v", target, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+func TestListAcceptsRetryingStatus(t *testing.T) {
+	rec := do(NewHandler(fakePinger{}, newFakeStore(), quiet), "GET", "/jobs?status=retrying", "")
+	if rec.Code != 200 {
+		t.Errorf("status=retrying: %d %s", rec.Code, rec.Body)
+	}
+	rec = do(NewHandler(fakePinger{}, newFakeStore(), quiet), "GET", "/jobs?status=done", "")
+	if !strings.Contains(rec.Body.String(), "retrying") {
+		t.Errorf("error should list valid statuses including retrying: %s", rec.Body)
 	}
 }

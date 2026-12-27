@@ -30,14 +30,37 @@ import (
 // promptly. Go cannot forcibly kill a goroutine, so a handler that ignores
 // ctx keeps running until it returns on its own.
 //
-// Returning nil marks the job succeeded; returning an error marks it failed.
+// Returning nil marks the job succeeded. Returning an error is a failed try:
+// it is retried with backoff while the job's budget lasts, then moved to the
+// dead-letter queue. Wrap the error with Permanent to skip the retries.
 type Handler func(ctx context.Context, job jobs.Job) error
+
+// Permanent marks err as not worth retrying (bad input, unknown account,
+// violated business rule): the job goes straight to the dead-letter queue.
+// Everything else, including panics and timeouts, is treated as transient.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err}
+}
+
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// IsPermanent reports whether err, or any error it wraps, was marked Permanent.
+func IsPermanent(err error) bool {
+	var pe *permanentError
+	return errors.As(err, &pe)
+}
 
 // Store is the persistence the pool needs. *storage.JobStore implements it.
 type Store interface {
 	Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error)
 	Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error
-	Fail(ctx context.Context, h jobs.LeaseHold, workerID, reason string) error
+	Fail(ctx context.Context, h jobs.LeaseHold, workerID string, f jobs.Failure, b jobs.Backoff) (jobs.FailOutcome, error)
 	Release(ctx context.Context, h jobs.LeaseHold, workerID string) error
 	RenewLeases(ctx context.Context, workerID string, holds []jobs.LeaseHold, lease time.Duration) ([]jobs.LeaseHold, error)
 
@@ -62,6 +85,9 @@ type Config struct {
 	// HeartbeatInterval is how often leases are renewed. Must be well below
 	// LeaseDuration so one slow or failed renewal does not lose every job.
 	HeartbeatInterval time.Duration
+
+	// Backoff schedules retries after transient failures.
+	Backoff jobs.Backoff
 }
 
 // storeTimeout bounds every individual store call. Store calls deliberately do
@@ -304,13 +330,16 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		// Cancelled by shutdown, not by its own failure: give it back.
 		storeErr = p.store.Release(sctx, hold, p.cfg.WorkerID)
 		log.Warn("job interrupted by shutdown, released to queue", "duration", elapsed.String())
-	case timedOut:
-		reason := fmt.Sprintf("timed out after %s: %v", p.cfg.JobTimeout, err)
-		storeErr = p.store.Fail(sctx, hold, p.cfg.WorkerID, reason)
-		log.Warn("job timed out", "duration", elapsed.String(), "err", err)
 	default:
-		storeErr = p.store.Fail(sctx, hold, p.cfg.WorkerID, err.Error())
-		log.Warn("job failed", "duration", elapsed.String(), "err", err)
+		f := jobs.Failure{Reason: err.Error(), Permanent: IsPermanent(err)}
+		if timedOut {
+			f.Reason = fmt.Sprintf("timed out after %s: %v", p.cfg.JobTimeout, err)
+		}
+		var out jobs.FailOutcome
+		out, storeErr = p.store.Fail(sctx, hold, p.cfg.WorkerID, f, p.cfg.Backoff)
+		if storeErr == nil {
+			logFailure(log, out, f, elapsed)
+		}
 	}
 
 	if errors.Is(storeErr, jobs.ErrNotOwner) {
@@ -321,6 +350,19 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		// The job ran but we could not record it; it stays 'running' until
 		// its lease expires and recovery requeues it (at-least-once).
 		log.Error("failed to record job outcome", "err", storeErr)
+	}
+}
+
+func logFailure(log *slog.Logger, out jobs.FailOutcome, f jobs.Failure, elapsed time.Duration) {
+	attrs := []any{"duration", elapsed.String(), "err", f.Reason,
+		"failures", out.FailureCount, "max_attempts", out.MaxAttempts}
+	switch {
+	case out.Status == jobs.StatusRetrying && out.RunAfter != nil:
+		log.Warn("job failed, will retry", append(attrs, "retry_in", time.Until(*out.RunAfter).Round(time.Millisecond).String())...)
+	case f.Permanent:
+		log.Error("job failed permanently, moved to dead-letter queue", attrs...)
+	default:
+		log.Error("job failed, retries exhausted, moved to dead-letter queue", attrs...)
 	}
 }
 

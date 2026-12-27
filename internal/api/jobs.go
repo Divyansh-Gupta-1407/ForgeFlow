@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -22,6 +23,7 @@ type JobStore interface {
 	Get(ctx context.Context, id uuid.UUID) (jobs.Job, error)
 	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, error)
 	ListWorkers(ctx context.Context, limit int) ([]jobs.Worker, error)
+	RequeueFailed(ctx context.Context, id uuid.UUID) (jobs.Job, error)
 }
 
 const (
@@ -46,6 +48,8 @@ type submitJobRequest struct {
 	// Pointer, so "omitted" (use the default) is distinguishable from an
 	// explicit 0 (lowest priority).
 	Priority *int `json:"priority"`
+	// Retry budget; omitted = jobs.DefaultMaxAttempts.
+	MaxAttempts *int `json:"max_attempts"`
 }
 
 // submit handles POST /jobs.
@@ -75,6 +79,9 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 		priority = *req.Priority
 	}
 	job, err := jobs.New(req.Type, req.Payload, priority)
+	if err == nil && req.MaxAttempts != nil {
+		err = job.SetMaxAttempts(*req.MaxAttempts)
+	}
 	if err != nil {
 		h.domainError(w, err)
 		return
@@ -121,7 +128,7 @@ func (h *jobHandlers) list(w http.ResponseWriter, r *http.Request) {
 	if s := q.Get("status"); s != "" {
 		f.Status = jobs.Status(s)
 		if !f.Status.Valid() {
-			writeError(w, http.StatusBadRequest, "invalid_status", "status must be one of pending, running, succeeded, failed")
+			writeError(w, http.StatusBadRequest, "invalid_status", "status must be one of "+statusList())
 			return
 		}
 	}
@@ -182,6 +189,9 @@ func (h *jobHandlers) domainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_failed", ve.Error())
 	case errors.Is(err, jobs.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "job not found")
+	case errors.Is(err, jobs.ErrNotRetryable):
+		// 409: the request is fine, but the job's current state forbids it.
+		writeError(w, http.StatusConflict, "not_retryable", err.Error())
 	default:
 		h.internalError(w, "job operation", err)
 	}
@@ -238,4 +248,30 @@ func (h *jobHandlers) listWorkers(w http.ResponseWriter, r *http.Request) {
 		resp.Workers = append(resp.Workers, v)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// retry handles POST /jobs/{id}/retry: replay a job from the dead-letter
+// queue with a fresh retry budget. Only failed jobs qualify (409 otherwise).
+// The dead-letter queue itself is GET /jobs?status=failed.
+func (h *jobHandlers) retry(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "job id must be a UUID")
+		return
+	}
+	job, err := h.store.RequeueFailed(r.Context(), id)
+	if err != nil {
+		h.domainError(w, err)
+		return
+	}
+	h.log.Info("job replayed from dead-letter queue", "job_id", job.ID, "type", job.Type)
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func statusList() string {
+	names := make([]string, len(jobs.Statuses))
+	for i, s := range jobs.Statuses {
+		names[i] = string(s)
+	}
+	return strings.Join(names, ", ")
 }

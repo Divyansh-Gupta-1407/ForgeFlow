@@ -160,3 +160,20 @@ func TestLoadLeaseSettings(t *testing.T) {
 		t.Error("lease < 2 × heartbeat must be rejected")
 	}
 }
+
+func TestLoadRetrySettings(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RetryBackoff.Base != 2*time.Second || cfg.RetryBackoff.Max != 5*time.Minute || cfg.RetryPromoteInterval != time.Second {
+		t.Errorf("retry defaults = %+v / %s", cfg.RetryBackoff, cfg.RetryPromoteInterval)
+	}
+	cfg, err = Load(env(map[string]string{"FORGEFLOW_RETRY_BASE_DELAY": "500ms", "FORGEFLOW_RETRY_MAX_DELAY": "10s"}))
+	if err != nil || cfg.RetryBackoff.Base != 500*time.Millisecond || cfg.RetryBackoff.Max != 10*time.Second {
+		t.Errorf("overrides: %+v %v", cfg.RetryBackoff, err)
+	}
+	if _, err := Load(env(map[string]string{"FORGEFLOW_RETRY_BASE_DELAY": "1m", "FORGEFLOW_RETRY_MAX_DELAY": "10s"})); err == nil {
+		t.Error("max < base must be rejected")
+	}
+}

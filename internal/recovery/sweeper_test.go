@@ -23,9 +23,20 @@ type fakeStore struct {
 	failNext  bool
 	calls     int
 	deadCalls int
+	due       int // retries waiting for promotion
+	promoted  int
 }
 
-func (f *fakeStore) RecoverExpiredLeases(_ context.Context, limit int) ([]jobs.RecoveredJob, error) {
+func (f *fakeStore) PromoteDueRetries(_ context.Context, limit int) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := min(limit, f.due)
+	f.due -= n
+	f.promoted += n
+	return n, nil
+}
+
+func (f *fakeStore) RecoverExpiredLeases(_ context.Context, limit int, _ jobs.Backoff) ([]jobs.RecoveredJob, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -92,4 +103,33 @@ func TestSweeperSurvivesErrorsAndKeepsRunning(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after cancellation")
 	}
+}
+
+// Promotion runs on its own, shorter interval, and drains in batches.
+func TestPromotesDueRetriesOnItsOwnInterval(t *testing.T) {
+	store := &fakeStore{}
+	s := New(store, Config{Interval: time.Hour, PromoteInterval: 10 * time.Millisecond, BatchSize: 100}, quiet)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+
+	time.Sleep(30 * time.Millisecond)
+	store.mu.Lock()
+	store.due = 250 // retries become due after the first round
+	store.mu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		store.mu.Lock()
+		p := store.promoted
+		store.mu.Unlock()
+		if p == 250 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("promoted %d of 250; the hourly sweep interval must not gate promotion", p)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
 }

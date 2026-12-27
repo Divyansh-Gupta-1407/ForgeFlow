@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,8 +60,14 @@ func (s *JobStore) RenewLeases(ctx context.Context, workerID string, holds []job
 	return renewed, nil
 }
 
-// RecoverExpiredLeases requeues up to limit running jobs whose lease has
+// RecoverExpiredLeases handles up to limit running jobs whose lease has
 // expired: their worker crashed, hung, or lost contact with the database.
+// A lost lease counts as a failed try, so a job that crashes every worker
+// that runs it ("poison pill") ends up in the dead-letter queue instead of
+// looping forever:
+//
+//   - budget left  -> 'retrying' with backoff, like any transient failure
+//   - budget spent -> 'failed' (DLQ)
 //
 // Any number of sweepers (one per worker process) may run this at once.
 // FOR UPDATE SKIP LOCKED makes concurrent sweeps split the work instead of
@@ -69,7 +76,8 @@ func (s *JobStore) RenewLeases(ctx context.Context, workerID string, holds []job
 //
 // The job keeps its attempt count: the next claim issues attempt+1, which is
 // what fences off the worker that lost it if that worker comes back.
-func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int) ([]jobs.RecoveredJob, error) {
+func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int, b jobs.Backoff) ([]jobs.RecoveredJob, error) {
+	giveUp := "(j.failure_count + 1 >= j.max_attempts)"
 	rows, err := s.pool.Query(ctx, `
 		WITH expired AS (
 			SELECT id, worker_id, attempt, lease_expires_at FROM jobs
@@ -78,14 +86,21 @@ func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int) ([]jobs.
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED
 		)
-		UPDATE jobs j
-		SET status = 'pending', worker_id = NULL, started_at = NULL,
-		    lease_expires_at = NULL, updated_at = now(),
-		    last_error = format('attempt %s abandoned: lease expired at %s without renewal by worker %s',
-		                        e.attempt, e.lease_expires_at, e.worker_id)
+		UPDATE jobs j SET
+			failure_count    = j.failure_count + 1,
+			status           = CASE WHEN `+giveUp+` THEN 'failed' ELSE 'retrying' END,
+			run_after        = CASE WHEN `+giveUp+` THEN NULL ELSE `+backoffSQL(2, 3)+` END,
+			finished_at      = CASE WHEN `+giveUp+` THEN now() ELSE NULL END,
+			worker_id        = CASE WHEN `+giveUp+` THEN j.worker_id ELSE NULL END,
+			started_at       = CASE WHEN `+giveUp+` THEN j.started_at ELSE NULL END,
+			lease_expires_at = NULL,
+			updated_at       = now(),
+			last_error       = format('attempt %s abandoned: lease expired at %s without renewal by worker %s',
+			                          e.attempt, e.lease_expires_at, e.worker_id)
 		FROM expired e
 		WHERE j.id = e.id
-		RETURNING j.id, j.type, e.worker_id, e.attempt, e.lease_expires_at`, limit)
+		RETURNING j.id, j.type, e.worker_id, e.attempt, e.lease_expires_at, j.status`,
+		limit, b.Base.Seconds(), b.Max.Seconds())
 	if err != nil {
 		return nil, fmt.Errorf("recover expired leases: %w", err)
 	}
@@ -94,4 +109,47 @@ func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int) ([]jobs.
 		return nil, fmt.Errorf("recover expired leases: %w", err)
 	}
 	return recovered, nil
+}
+
+// PromoteDueRetries moves up to limit retrying jobs whose backoff has
+// elapsed back to pending, where workers can claim them. Like recovery it
+// is safe to run from every worker at once (SKIP LOCKED, single statement).
+func (s *JobStore) PromoteDueRetries(ctx context.Context, limit int) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+		WITH due AS (
+			SELECT id FROM jobs
+			WHERE status = 'retrying' AND run_after <= now()
+			ORDER BY run_after
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE jobs j SET status = 'pending', run_after = NULL, updated_at = now()
+		FROM due WHERE j.id = due.id`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("promote due retries: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// RequeueFailed replays a job from the dead-letter queue: back to pending
+// with a fresh retry budget. last_error is kept as history. attempt is
+// untouched (fencing tokens only increase).
+func (s *JobStore) RequeueFailed(ctx context.Context, id uuid.UUID) (jobs.Job, error) {
+	row := s.pool.QueryRow(ctx, `
+		UPDATE jobs SET status = 'pending', failure_count = 0, finished_at = NULL,
+		       worker_id = NULL, started_at = NULL, run_after = NULL, updated_at = now()
+		WHERE id = $1 AND status = 'failed'
+		RETURNING `+jobColumns, id)
+	j, err := scanJob(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Distinguish "no such job" from "job exists but is not failed".
+		if _, getErr := s.Get(ctx, id); errors.Is(getErr, jobs.ErrNotFound) {
+			return jobs.Job{}, jobs.ErrNotFound
+		}
+		return jobs.Job{}, jobs.ErrNotRetryable
+	}
+	if err != nil {
+		return jobs.Job{}, fmt.Errorf("requeue job %s: %w", id, err)
+	}
+	return j, nil
 }

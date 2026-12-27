@@ -22,7 +22,7 @@ func NewJobStore(pool *pgxpool.Pool) *JobStore {
 	return &JobStore{pool: pool}
 }
 
-const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at"
+const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at, max_attempts, failure_count, run_after"
 
 // Create inserts a new job and returns it as stored, including the
 // database-assigned timestamps.
@@ -32,10 +32,10 @@ const jobColumns = "id, type, payload, status, priority, created_at, updated_at,
 // it to the WAL), which is exactly the guarantee "202 Accepted" promises.
 func (s *JobStore) Create(ctx context.Context, j jobs.Job) (jobs.Job, error) {
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO jobs (id, type, payload, status, priority)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO jobs (id, type, payload, status, priority, max_attempts)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING `+jobColumns,
-		j.ID, j.Type, j.Payload, j.Status, j.Priority)
+		j.ID, j.Type, j.Payload, j.Status, j.Priority, j.MaxAttempts)
 	created, err := scanJob(row)
 	if err != nil {
 		return jobs.Job{}, fmt.Errorf("insert job: %w", err)
@@ -102,6 +102,7 @@ func (s *JobStore) List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, err
 func scanJob(row pgx.Row) (jobs.Job, error) {
 	var j jobs.Job
 	err := row.Scan(&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.CreatedAt, &j.UpdatedAt,
-		&j.WorkerID, &j.StartedAt, &j.FinishedAt, &j.LastError, &j.Attempt, &j.LeaseExpiresAt)
+		&j.WorkerID, &j.StartedAt, &j.FinishedAt, &j.LastError, &j.Attempt, &j.LeaseExpiresAt,
+		&j.MaxAttempts, &j.FailureCount, &j.RunAfter)
 	return j, err
 }

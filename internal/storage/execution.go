@@ -129,13 +129,53 @@ func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID stri
 		h.JobID, h.Attempt, workerID)
 }
 
-// Fail marks the held job as failed, recording why.
-func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID, reason string) error {
-	return s.finish(ctx, "fail", `
-		UPDATE jobs SET status = 'failed', finished_at = now(), updated_at = now(),
-		       lease_expires_at = NULL, last_error = $4
-		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
-		h.JobID, h.Attempt, workerID, truncate(reason, maxErrorBytes))
+// Fail records a failed attempt of the held job and decides what happens
+// next, atomically, in one fenced UPDATE:
+//
+//   - permanent failure, or this was the last allowed try -> 'failed' (DLQ)
+//   - otherwise -> 'retrying', claimable again at run_after = now() + backoff
+//
+// Deciding in SQL (rather than reading the row, deciding in Go, then
+// writing) means there is no window in which another process could change
+// failure_count between the read and the write.
+func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID string, f jobs.Failure, b jobs.Backoff) (jobs.FailOutcome, error) {
+	giveUp := "($5::bool OR failure_count + 1 >= max_attempts)"
+	row := s.pool.QueryRow(ctx, `
+		UPDATE jobs SET
+			failure_count    = failure_count + 1,
+			last_error       = $4,
+			status           = CASE WHEN `+giveUp+` THEN 'failed' ELSE 'retrying' END,
+			run_after        = CASE WHEN `+giveUp+` THEN NULL ELSE `+backoffSQL(6, 7)+` END,
+			finished_at      = CASE WHEN `+giveUp+` THEN now() ELSE NULL END,
+			-- a retrying job is unowned; a dead one remembers who ran it last
+			worker_id        = CASE WHEN `+giveUp+` THEN worker_id ELSE NULL END,
+			started_at       = CASE WHEN `+giveUp+` THEN started_at ELSE NULL END,
+			lease_expires_at = NULL,
+			updated_at       = now()
+		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'
+		RETURNING status, failure_count, max_attempts, run_after`,
+		h.JobID, h.Attempt, workerID, truncate(f.Reason, maxErrorBytes), f.Permanent,
+		b.Base.Seconds(), b.Max.Seconds())
+	var out jobs.FailOutcome
+	err := row.Scan(&out.Status, &out.FailureCount, &out.MaxAttempts, &out.RunAfter)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, fmt.Errorf("fail job %s (attempt %d): %w", h.JobID, h.Attempt, jobs.ErrNotOwner)
+	}
+	if err != nil {
+		return out, fmt.Errorf("fail job: %w", err)
+	}
+	return out, nil
+}
+
+// backoffSQL is the one implementation of the retry delay (see jobs.Backoff
+// for the definition). It reads failure_count BEFORE the increment, i.e.
+// n-1 for the n-th failure, so the n-th failure waits Base × 2^(n-1).
+// random() is evaluated per row, so jobs failing in the same statement get
+// independent jitter. $base and $max are seconds.
+func backoffSQL(baseParam, maxParam int) string {
+	return fmt.Sprintf(
+		"now() + make_interval(secs => least($%d::float8, $%d::float8 * power(2, failure_count)) * (0.5 + random() * 0.5))",
+		maxParam, baseParam)
 }
 
 // Release hands the held job back to the queue untouched, e.g. when the

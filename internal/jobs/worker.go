@@ -21,6 +21,7 @@ type RecoveredJob struct {
 	WorkerID       string // the worker that lost it
 	Attempt        int    // the attempt that was abandoned
 	LeaseExpiredAt time.Time
+	Outcome        Status // StatusRetrying, or StatusFailed if its budget was spent
 }
 
 // WorkerStatus is a worker process's lifecycle state in the registry.

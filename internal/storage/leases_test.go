@@ -25,6 +25,18 @@ func expireLease(t *testing.T, pool *pgxpool.Pool, h jobs.LeaseHold) {
 	}
 }
 
+// makeRetriesDue ends every backoff now and promotes those jobs to pending.
+func makeRetriesDue(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, "UPDATE jobs SET run_after = now() - interval '1 second' WHERE status = 'retrying'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewJobStore(pool).PromoteDueRetries(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClaimIssuesAttemptAndLease(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
@@ -71,7 +83,7 @@ func TestRecoverExpiredLeases(t *testing.T) {
 	alive, _, _ := store.Claim(ctx, claimReq("w-alive", []string{"noop"}, fifo))
 	expireLease(t, pool, holdOf(dead))
 
-	recovered, err := store.RecoverExpiredLeases(ctx, 100)
+	recovered, err := store.RecoverExpiredLeases(ctx, 100, testBackoff)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,9 +91,15 @@ func TestRecoverExpiredLeases(t *testing.T) {
 		t.Fatalf("recovered = %+v, want only the dead worker's job", recovered)
 	}
 
+	// A lost lease is a failed try (Phase 6): the job waits out a backoff
+	// in 'retrying' before it can be claimed again.
+	if recovered[0].Outcome != jobs.StatusRetrying {
+		t.Errorf("outcome = %s, want retrying", recovered[0].Outcome)
+	}
 	got, _ := store.Get(ctx, dead.ID)
-	if got.Status != jobs.StatusPending || got.WorkerID != nil || got.LeaseExpiresAt != nil {
-		t.Errorf("recovered job not requeued cleanly: %+v", got)
+	if got.Status != jobs.StatusRetrying || got.WorkerID != nil || got.LeaseExpiresAt != nil ||
+		got.RunAfter == nil || got.FailureCount != 1 {
+		t.Errorf("recovered job not queued for retry cleanly: %+v", got)
 	}
 	if got.LastError == nil || !strings.Contains(*got.LastError, "lease expired") || !strings.Contains(*got.LastError, "w-dead") {
 		t.Errorf("last_error = %v, want reason naming the worker", got.LastError)
@@ -89,7 +107,7 @@ func TestRecoverExpiredLeases(t *testing.T) {
 	if got, _ := store.Get(ctx, alive.ID); got.Status != jobs.StatusRunning {
 		t.Errorf("job with a valid lease was touched: %s", got.Status)
 	}
-	if again, _ := store.RecoverExpiredLeases(ctx, 100); len(again) != 0 {
+	if again, _ := store.RecoverExpiredLeases(ctx, 100, testBackoff); len(again) != 0 {
 		t.Errorf("second sweep recovered %d jobs, want 0", len(again))
 	}
 }
@@ -109,9 +127,10 @@ func TestFencingRejectsStaleAttemptFromSameWorker(t *testing.T) {
 
 	first, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 	expireLease(t, pool, holdOf(first))
-	if r, _ := store.RecoverExpiredLeases(ctx, 10); len(r) != 1 {
+	if r, _ := store.RecoverExpiredLeases(ctx, 10, testBackoff); len(r) != 1 {
 		t.Fatal("job not recovered")
 	}
+	makeRetriesDue(t, pool)
 	second, ok, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 	if !ok || second.ID != first.ID || second.Attempt != 2 {
 		t.Fatalf("re-claim = %+v, want same job as attempt 2", second)
@@ -120,7 +139,7 @@ func TestFencingRejectsStaleAttemptFromSameWorker(t *testing.T) {
 	stale := holdOf(first)
 	for name, err := range map[string]error{
 		"complete": store.Complete(ctx, stale, "w1"),
-		"fail":     store.Fail(ctx, stale, "w1", "zombie says it failed"),
+		"fail":     failErr(store.Fail(ctx, stale, "w1", jobs.Failure{Reason: "zombie says it failed"}, testBackoff)),
 		"release":  store.Release(ctx, stale, "w1"),
 	} {
 		if !errors.Is(err, jobs.ErrNotOwner) {
@@ -166,7 +185,7 @@ func TestRenewLeases(t *testing.T) {
 	if got.LeaseExpiresAt == nil || time.Until(*got.LeaseExpiresAt) < 90*time.Second {
 		t.Errorf("lease not extended: %v", got.LeaseExpiresAt)
 	}
-	if r, _ := store.RecoverExpiredLeases(ctx, 10); len(r) != 0 {
+	if r, _ := store.RecoverExpiredLeases(ctx, 10, testBackoff); len(r) != 0 {
 		t.Errorf("renewed job was recovered: %+v", r)
 	}
 	if renewed, err := store.RenewLeases(ctx, "w1", nil, testLease); err != nil || renewed != nil {
@@ -199,7 +218,7 @@ func TestConcurrentSweepersRecoverEachJobOnce(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for {
-				r, err := store.RecoverExpiredLeases(ctx, 7) // small batches to force interleaving
+				r, err := store.RecoverExpiredLeases(ctx, 7, testBackoff) // small batches to force interleaving
 				if err != nil {
 					t.Error(err)
 					return

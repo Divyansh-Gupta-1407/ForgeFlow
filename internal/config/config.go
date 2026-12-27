@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"forgeflow/internal/jobs"
 	"forgeflow/internal/scheduler"
 )
 
@@ -57,6 +58,12 @@ type Config struct {
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
 	RecoveryInterval  time.Duration
+
+	// Retries (Phase 6): delay after the n-th failure is
+	// min(RetryMaxDelay, RetryBaseDelay × 2^(n-1)) × uniform(0.5, 1).
+	RetryBackoff jobs.Backoff
+	// RetryPromoteInterval is how often due retries become claimable.
+	RetryPromoteInterval time.Duration
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -123,6 +130,17 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("FORGEFLOW_LEASE_DURATION (%s) must be at least 2 × FORGEFLOW_HEARTBEAT_INTERVAL (%s)",
 			cfg.LeaseDuration, cfg.HeartbeatInterval))
 	}
+
+	cfg.RetryBackoff.Base, err = duration(getenv, "FORGEFLOW_RETRY_BASE_DELAY", 2*time.Second)
+	errs = append(errs, err)
+	cfg.RetryBackoff.Max, err = duration(getenv, "FORGEFLOW_RETRY_MAX_DELAY", 5*time.Minute)
+	errs = append(errs, err)
+	if cfg.RetryBackoff.Max < cfg.RetryBackoff.Base {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_RETRY_MAX_DELAY (%s) must be >= FORGEFLOW_RETRY_BASE_DELAY (%s)",
+			cfg.RetryBackoff.Max, cfg.RetryBackoff.Base))
+	}
+	cfg.RetryPromoteInterval, err = duration(getenv, "FORGEFLOW_RETRY_PROMOTE_INTERVAL", time.Second)
+	errs = append(errs, err)
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(lvl)); err != nil {

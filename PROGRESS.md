@@ -9,7 +9,8 @@
 | 3. Job Execution Engine | ✅ Complete (2026-12-26) |
 | 4. Job Scheduling Engine | ✅ Complete (2026-12-27) |
 | 5. Worker Management & Lease System | ✅ Complete (2026-12-27) |
-| 6. Retry Mechanism & Dead Letter Queue | Not started; waiting for explicit go-ahead |
+| 6. Retry Mechanism & Dead Letter Queue | ✅ Complete (2026-12-27) |
+| 7. Idempotency & Execution Reliability | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -20,8 +21,71 @@ FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forge
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
-Test count at end of Phase 5: 47 unit + 28 PostgreSQL integration (75 total), plus `BenchmarkClaimDecision`:
+Test count at end of Phase 6: 56 unit + 36 PostgreSQL integration (92 total), plus `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 6: Retry Mechanism & Dead Letter Queue ✅
+
+### State machine
+```
+running ──success──────────────────────────────────────▶ succeeded
+   │──transient error / timeout / panic / lost lease, budget left ─▶ retrying ──due (promoter)──▶ pending
+   │──Permanent(err) or failure_count reaches max_attempts ───────▶ failed  (= dead-letter queue)
+   └──graceful shutdown release (budget untouched) ──▶ pending          │
+                                                     POST /jobs/{id}/retry ──▶ pending (fresh budget)
+```
+Backoff after the n-th failure: `min(max, base·2^(n-1)) × uniform(0.5, 1)` (equal jitter), computed in SQL on the DB clock.
+
+### Design evidence: why a separate `retrying` status
+100k jobs waiting out their backoff, ahead of 1 ready job (rolled-back transaction on the dev DB):
+| Model | Rows filtered to claim 1 job | Buffers | Time |
+|---|---|---|---|
+| A: `pending` + `run_after <= now()` filter | 100,650 | 2,213 | 15.9 ms |
+| B: separate `retrying` status (chosen) | 7 | 10 | 0.05 ms |
+
+(One earlier B run showed 3,117 buffers that did not reproduce in two later runs; treated as noise.)
+
+### Evidence (real processes; base 1s, lease 3s)
+| Scenario | Result |
+|---|---|
+| flaky, fails 2× | succeeded on try 3; gaps 1.0 s and 2.0 s (within backoff windows plus 200 ms promotion granularity) |
+| always fails, budget 3 | DLQ after 3; replay → 202, 3 more tries (attempt 4–6), DLQ again; replay of a non-failed job → 409 |
+| permanent, budget 10 | DLQ after 1 |
+| poison pill (`os.Exit` in the handler), budget 2 | crashed workers S1 and S2, then DLQ; S3 stayed up |
+| Jitter removed (mutation) | jitter test failed: 100 retries bunched in 103 ms |
+
+### Acceptance criteria
+- [x] Migration 0005: `max_attempts` (1–25, default 3), `failure_count`, `run_after`, `retrying` status, constraints, promoter index
+- [x] Transient failures retry with exponential backoff and equal jitter; bounds checked against `jobs.Backoff.Range`
+- [x] `worker.Permanent(err)` (also when wrapped) skips retries; panics and timeouts are transient
+- [x] Lost leases spend budget, so poison pills end in the DLQ (integration test + real crash loop)
+- [x] Graceful releases don't spend budget
+- [x] Promoter (every worker, every 1 s, SKIP LOCKED) makes due retries claimable
+- [x] DLQ = `GET /jobs?status=failed`; replay `POST /jobs/{id}/retry` (202 / 409 / 404 / 400)
+- [x] `max_attempts` settable per job on submit
+- [x] `go vet` and `go test -race` pass
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Waiting retries | own status `retrying` + promoter | Claim queries and indexes only ever see ready jobs (see evidence) |
+| DLQ storage | terminal `failed` status in `jobs`, not a separate table | No row moves; job references (Phase 9 DAGs) stay valid; partial indexes keep hot paths clean |
+| Budget counter | `failure_count`, separate from `attempt` | `attempt` is a fencing token (never decreases); the budget resets on replay |
+| What spends budget | handler errors, timeouts, panics, lost leases | A crash is a failure, otherwise poison pills loop; shutdown releases are not |
+| Backoff location | one SQL expression shared by Fail and recovery | One implementation, DB clock, per-row `random()` jitter |
+| Jitter | equal (`0.5–1 ×`) | Spreads synchronized failures but keeps a minimum delay, unlike full jitter |
+| Fail decision | decided inside the fenced UPDATE (CASE) | No read-decide-write race on `failure_count` |
+| Error classification | opt-in `Permanent` | Unknown errors are safer to retry than to drop |
+
+### Known limitations
+- Retry timing granularity = promote interval (1 s default): a retry can run up to 1 s late.
+- One backoff policy per deployment; no per-type policy, `Retry-After` support or circuit breaker.
+- Replay is one job at a time; no bulk replay by type or error.
+- **Retries make at-least-once concrete:** every retried try re-runs the handler's side effects (Phase 7).
+- Each worker runs the promoter: N workers make N cheap queries per second.
+- `last_error` holds only the most recent failure; there's no per-attempt history table.
 
 ---
 
@@ -75,7 +139,7 @@ recovery sweep (every worker, every 10s):
 | Retry limits | not here | Recovery always requeues; limits, backoff and DLQ are Phase 6 |
 
 ### Known limitations
-- **Poison jobs loop forever:** a job that crashes every worker is requeued indefinitely (Phase 6 adds max attempts and a DLQ).
+- ~~Poison jobs loop forever~~ — fixed in Phase 6 (lost leases spend the retry budget; real crash loop ends in the DLQ).
 - **At-least-once:** in the zombie run, the work executed twice (Z#1 and H#2). Side effects need Phase 7 idempotency.
 - Self-fencing is best-effort (a frozen process can't act on time). The DB fence is the guarantee, as the zombie run showed.
 - Worst-case detection is about lease + sweep interval (40 s with defaults); shorter leases mean more heartbeat writes.

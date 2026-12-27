@@ -17,26 +17,31 @@ import (
 
 // Status is a job's lifecycle state.
 //
-//	pending ──claim──▶ running ──▶ succeeded
-//	                      └──────▶ failed
+//	pending ──claim──▶ running ──success──────────────────────▶ succeeded
+//	   ▲                  │──transient failure, budget left ─▶ retrying ──due──┐
+//	   │                  │──permanent / budget exhausted ───▶ failed (DLQ)   │
+//	   │                  └──release (graceful shutdown) ──┐        │ replay  │
+//	   └───────────────────────────────────────────────────┴────────┴─────────┘
 //
-//	running ──release (graceful shutdown)──▶ pending
-//
-// The API creates pending jobs; workers (internal/worker) perform the other
-// transitions. Retries and dead-lettering (Phase 6) extend this machine.
+// The API creates pending jobs and replays failed ones; workers and the
+// recovery sweeper perform the other transitions.
 type Status string
 
 const (
 	StatusPending   Status = "pending"
 	StatusRunning   Status = "running"
+	StatusRetrying  Status = "retrying" // failed, waiting out its backoff
 	StatusSucceeded Status = "succeeded"
-	StatusFailed    Status = "failed"
+	StatusFailed    Status = "failed" // terminal; failed jobs form the dead-letter queue
 )
+
+// Statuses lists every status, in lifecycle order.
+var Statuses = []Status{StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed}
 
 // Valid reports whether s is a known status.
 func (s Status) Valid() bool {
 	switch s {
-	case StatusPending, StatusRunning, StatusSucceeded, StatusFailed:
+	case StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed:
 		return true
 	}
 	return false
@@ -62,6 +67,11 @@ type Job struct {
 	// token: writes about a running job must quote the attempt they hold.
 	Attempt        int        `json:"attempt"`
 	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+
+	// Retry fields (Phase 6).
+	MaxAttempts  int        `json:"max_attempts"`
+	FailureCount int        `json:"failure_count"`
+	RunAfter     *time.Time `json:"run_after,omitempty"` // set while retrying
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an
@@ -81,6 +91,13 @@ const (
 	DefaultPriority = 5
 )
 
+// Retry budget bounds.
+const (
+	MinMaxAttempts     = 1
+	MaxMaxAttempts     = 25
+	DefaultMaxAttempts = 3
+)
+
 // ErrNotFound is returned by stores when a job id does not exist.
 var ErrNotFound = errors.New("job not found")
 
@@ -89,6 +106,10 @@ var ErrNotFound = errors.New("job not found")
 // worker. The caller must not retry the update; the row belongs to someone
 // else now.
 var ErrNotOwner = errors.New("job is not running under this worker")
+
+// ErrNotRetryable is returned when replaying a job that is not in the
+// dead-letter queue (only failed jobs can be replayed).
+var ErrNotRetryable = errors.New("only failed jobs can be retried")
 
 // ValidationError describes why a submission was rejected. It names the
 // offending field so API clients can show precise feedback.
@@ -129,7 +150,17 @@ func New(jobType string, payload json.RawMessage, priority int) (Job, error) {
 	if err != nil {
 		return Job{}, fmt.Errorf("generate job id: %w", err)
 	}
-	return Job{ID: id, Type: jobType, Payload: payload, Status: StatusPending, Priority: priority}, nil
+	return Job{ID: id, Type: jobType, Payload: payload, Status: StatusPending, Priority: priority,
+		MaxAttempts: DefaultMaxAttempts}, nil
+}
+
+// SetMaxAttempts overrides the default retry budget of a job built by New.
+func (j *Job) SetMaxAttempts(n int) error {
+	if n < MinMaxAttempts || n > MaxMaxAttempts {
+		return &ValidationError{"max_attempts", fmt.Sprintf("must be between %d and %d", MinMaxAttempts, MaxMaxAttempts)}
+	}
+	j.MaxAttempts = n
+	return nil
 }
 
 // ListFilter selects a page of jobs, newest first.

@@ -59,13 +59,19 @@ curl -s localhost:8080/readyz   # {"postgres":"ok","status":"ok"}
 ```bash
 # Submit a job -> 202 Accepted, Location: /jobs/{id}
 # "priority" is optional: 0 (lowest) to 9 (most urgent), default 5.
-curl -si -X POST localhost:8080/jobs -d '{"type":"email.send","priority":7,"payload":{"to":"a@b.c"}}'
+# "max_attempts" is optional: tries before the dead-letter queue, 1-25, default 3.
+curl -si -X POST localhost:8080/jobs -d '{"type":"email.send","priority":7,"max_attempts":5,"payload":{"to":"a@b.c"}}'
 
 # Fetch one job
 curl -s localhost:8080/jobs/<id>
 
 # List jobs, newest first; pass next_cursor back as ?before= for the next page
 curl -s 'localhost:8080/jobs?status=pending&limit=20'
+
+# Dead-letter queue: jobs that failed permanently or ran out of retries
+curl -s 'localhost:8080/jobs?status=failed'
+# Replay one from the DLQ with a fresh retry budget (409 if it is not failed)
+curl -s -X POST localhost:8080/jobs/<id>/retry
 
 # Workers: who is alive, busy or free
 curl -s localhost:8080/workers | jq '.workers[] | {id, status, running_jobs, free_slots}'
@@ -82,8 +88,10 @@ Demo job types registered by the worker:
 |---|---|---|
 | `noop` | – | succeeds immediately |
 | `sleep` | `{"duration_ms": 2000}` | succeeds after the delay |
-| `fail` | `{"message": "..."}` | fails with the message |
-| `panic` | – | panics (recovered; job marked failed) |
+| `fail` | `{"message": "...", "permanent": false}` | fails (retried; `permanent: true` skips retries) |
+| `flaky` | `{"fail_times": 2}` | fails the first N tries, then succeeds |
+| `panic` | – | panics (recovered; counts as a transient failure) |
+| `crash` | – | kills the worker process (poison pill; ends in the DLQ) |
 
 ### Leases and crash recovery
 
@@ -93,6 +101,14 @@ sweeps every `FORGEFLOW_RECOVERY_INTERVAL` (10s) and requeues jobs whose
 lease expired, so a crashed worker's jobs run again within about 40s. Each
 claim increments the job's `attempt`, and a worker whose lease was lost can
 no longer change the job (fencing).
+
+### Retries and the dead-letter queue
+
+A failed try is retried after `min(FORGEFLOW_RETRY_MAX_DELAY, FORGEFLOW_RETRY_BASE_DELAY × 2^(n-1))`
+with random jitter (waiting jobs have status `retrying`), until the job's
+`max_attempts` is used up; then it is `failed`, which is the dead-letter
+queue. A crashed worker's lost lease counts as a failed try. Handlers return
+`worker.Permanent(err)` for errors not worth retrying.
 
 ### Scheduling policies
 

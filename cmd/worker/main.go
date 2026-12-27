@@ -62,6 +62,7 @@ func run() error {
 		DrainTimeout:      cfg.ShutdownTimeout,
 		LeaseDuration:     cfg.LeaseDuration,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Backoff:           cfg.RetryBackoff,
 	}, log)
 	registerDemoHandlers(p)
 
@@ -70,6 +71,8 @@ func run() error {
 	sweeper := recovery.New(store, recovery.Config{
 		Interval:         cfg.RecoveryInterval,
 		WorkerStaleAfter: cfg.LeaseDuration,
+		Backoff:          cfg.RetryBackoff,
+		PromoteInterval:  cfg.RetryPromoteInterval,
 	}, log)
 	sweepDone := make(chan struct{})
 	go func() { sweeper.Run(ctx); close(sweepDone) }()

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -30,6 +31,7 @@ type fakeStore struct {
 	sawReq    scheduler.ClaimRequest
 	completed []uuid.UUID
 	failed    map[uuid.UUID]string
+	permanent map[uuid.UUID]bool
 	released  []uuid.UUID
 
 	renewErr  error // when set, RenewLeases fails
@@ -42,7 +44,8 @@ type fakeStore struct {
 }
 
 func newFakeStore(js ...jobs.Job) *fakeStore {
-	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}, renewals: map[uuid.UUID][]time.Time{}}
+	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}, permanent: map[uuid.UUID]bool{},
+		renewals: map[uuid.UUID][]time.Time{}}
 }
 
 func (f *fakeStore) Claim(_ context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error) {
@@ -70,11 +73,12 @@ func (f *fakeStore) Complete(_ context.Context, h jobs.LeaseHold, _ string) erro
 	return nil
 }
 
-func (f *fakeStore) Fail(_ context.Context, h jobs.LeaseHold, _, reason string) error {
+func (f *fakeStore) Fail(_ context.Context, h jobs.LeaseHold, _ string, fl jobs.Failure, _ jobs.Backoff) (jobs.FailOutcome, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.failed[h.JobID] = reason
-	return nil
+	f.failed[h.JobID] = fl.Reason
+	f.permanent[h.JobID] = fl.Permanent
+	return jobs.FailOutcome{Status: jobs.StatusFailed, FailureCount: 1, MaxAttempts: 1}, nil
 }
 
 func (f *fakeStore) Release(_ context.Context, h jobs.LeaseHold, _ string) error {
@@ -369,4 +373,45 @@ func TestRegisterPanicsOnDuplicate(t *testing.T) {
 		}
 	}()
 	p.Register("x", func(context.Context, jobs.Job) error { return nil })
+}
+
+// Handlers choose whether a failure is worth retrying. Only errors wrapped
+// with Permanent (directly or deeper in the chain) skip retries; panics and
+// timeouts are transient.
+func TestPermanentVersusTransientFailures(t *testing.T) {
+	transient, permanent, wrapped, boom, slow :=
+		job(t, "transient"), job(t, "permanent"), job(t, "wrapped"), job(t, "boom"), job(t, "slow")
+	store := newFakeStore(transient, permanent, wrapped, boom, slow)
+	cfg := testConfig()
+	cfg.JobTimeout = 50 * time.Millisecond
+	p := New(store, cfg, quiet)
+	p.Register("transient", func(context.Context, jobs.Job) error { return errors.New("503") })
+	p.Register("permanent", func(context.Context, jobs.Job) error { return Permanent(errors.New("bad payload")) })
+	p.Register("wrapped", func(context.Context, jobs.Job) error {
+		return fmt.Errorf("charging card: %w", Permanent(errors.New("card declined")))
+	})
+	p.Register("boom", func(context.Context, jobs.Job) error { panic("bug") })
+	p.Register("slow", func(ctx context.Context, _ jobs.Job) error { <-ctx.Done(); return ctx.Err() })
+
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 5 }); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		j    jobs.Job
+		want bool
+	}{{transient, false}, {permanent, true}, {wrapped, true}, {boom, false}, {slow, false}} {
+		j, want := c.j, c.want
+		if got := store.permanent[j.ID]; got != want {
+			t.Errorf("%s: permanent = %v, want %v (reason %q)", j.Type, got, want, store.failed[j.ID])
+		}
+	}
+	if store.failed[wrapped.ID] != "charging card: card declined" {
+		t.Errorf("wrapped reason = %q; Permanent must not change the message", store.failed[wrapped.ID])
+	}
+}
+
+func TestPermanentNil(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Error("Permanent(nil) must be nil, or a successful handler would look failed")
+	}
 }

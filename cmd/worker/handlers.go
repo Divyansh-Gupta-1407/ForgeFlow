@@ -5,14 +5,18 @@ package main
 //
 //	noop                                  succeeds immediately
 //	sleep {"duration_ms": 2000}           succeeds after a delay (respects cancellation)
-//	fail  {"message": "boom"}             always fails with the given message
+//	fail  {"message": "boom"}             always fails (transient: retried, then dead-lettered)
+//	fail  {"permanent": true}             fails permanently (straight to the dead-letter queue)
+//	flaky {"fail_times": 2}               fails the first N tries, then succeeds
 //	panic                                 panics, to show panic recovery
+//	crash                                 kills the whole worker process (poison pill)
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"forgeflow/internal/jobs"
@@ -44,13 +48,38 @@ func registerDemoHandlers(p *worker.Pool) {
 
 	p.Register("fail", func(_ context.Context, j jobs.Job) error {
 		var in struct {
-			Message string `json:"message"`
+			Message   string `json:"message"`
+			Permanent bool   `json:"permanent"`
 		}
 		_ = json.Unmarshal(j.Payload, &in)
 		if in.Message == "" {
 			in.Message = "demo failure"
 		}
+		if in.Permanent {
+			return worker.Permanent(errors.New(in.Message))
+		}
 		return errors.New(in.Message)
+	})
+
+	p.Register("flaky", func(_ context.Context, j jobs.Job) error {
+		var in struct {
+			FailTimes int `json:"fail_times"`
+		}
+		if err := json.Unmarshal(j.Payload, &in); err != nil {
+			return worker.Permanent(fmt.Errorf("invalid payload: %w", err))
+		}
+		if j.FailureCount < in.FailTimes {
+			return fmt.Errorf("flaky failure %d of %d", j.FailureCount+1, in.FailTimes)
+		}
+		return nil
+	})
+
+	p.Register("crash", func(context.Context, jobs.Job) error {
+		// Simulates a bug that takes the process down (segfault in a C
+		// library, OOM kill): no deferred cleanup, no outcome recorded.
+		// Only the lease expiring tells the system anything happened.
+		os.Exit(3)
+		return nil
 	})
 
 	p.Register("panic", func(context.Context, jobs.Job) error {

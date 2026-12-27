@@ -27,6 +27,12 @@ func claimReq(workerID string, types []string, p scheduler.Policy) scheduler.Cla
 	return scheduler.ClaimRequest{WorkerID: workerID, Types: types, Policy: p, Lease: testLease}
 }
 
+// testBackoff keeps retry delays short and predictable in tests.
+var testBackoff = jobs.Backoff{Base: time.Second, Max: time.Minute}
+
+// failErr drops Fail's outcome where a test only cares about the error.
+func failErr(_ jobs.FailOutcome, err error) error { return err }
+
 // holdOf is the lease hold a successful claim returned.
 func holdOf(j jobs.Job) jobs.LeaseHold { return jobs.LeaseHold{JobID: j.ID, Attempt: j.Attempt} }
 
@@ -150,7 +156,8 @@ func TestCompleteAndFail(t *testing.T) {
 	if err := store.Complete(ctx, holdOf(a), "w1"); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if err := store.Fail(ctx, holdOf(b), "w1", "smtp: connection refused"); err != nil {
+	// Permanent, so it is final now; retry paths are tested in retry_test.go.
+	if err := failErr(store.Fail(ctx, holdOf(b), "w1", jobs.Failure{Reason: "smtp: connection refused", Permanent: true}, testBackoff)); err != nil {
 		t.Fatalf("fail: %v", err)
 	}
 
@@ -174,7 +181,7 @@ func TestTransitionsRequireOwnership(t *testing.T) {
 
 	for name, err := range map[string]error{
 		"complete by other": store.Complete(ctx, holdOf(j), "w2"),
-		"fail by other":     store.Fail(ctx, holdOf(j), "w2", "x"),
+		"fail by other":     failErr(store.Fail(ctx, holdOf(j), "w2", jobs.Failure{Reason: "x"}, testBackoff)),
 		"release by other":  store.Release(ctx, holdOf(j), "w2"),
 		"unknown job":       store.Complete(ctx, jobs.LeaseHold{JobID: uuid.Must(uuid.NewV7()), Attempt: 1}, "w1"),
 	} {
@@ -186,7 +193,7 @@ func TestTransitionsRequireOwnership(t *testing.T) {
 	if err := store.Complete(ctx, holdOf(j), "w1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Fail(ctx, holdOf(j), "w1", "late"); !errors.Is(err, jobs.ErrNotOwner) {
+	if err := failErr(store.Fail(ctx, holdOf(j), "w1", jobs.Failure{Reason: "late"}, testBackoff)); !errors.Is(err, jobs.ErrNotOwner) {
 		t.Errorf("fail after complete: err = %v, want ErrNotOwner", err)
 	}
 	if got, _ := store.Get(ctx, j.ID); got.Status != jobs.StatusSucceeded {
@@ -236,7 +243,7 @@ func TestLongErrorIsTruncated(t *testing.T) {
 
 	// Multi-byte characters so a naive byte cut would produce invalid UTF-8.
 	huge := strings.Repeat("é", maxErrorBytes)
-	if err := store.Fail(ctx, holdOf(j), "w1", huge); err != nil {
+	if err := failErr(store.Fail(ctx, holdOf(j), "w1", jobs.Failure{Reason: huge}, testBackoff)); err != nil {
 		t.Fatalf("fail with huge error: %v", err)
 	}
 	got, _ := store.Get(ctx, j.ID)

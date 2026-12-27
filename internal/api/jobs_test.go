@@ -22,9 +22,16 @@ import (
 // microseconds without a database. The real SQL is covered by the storage
 // package's integration tests.
 type fakeStore struct {
-	mu   sync.Mutex
-	jobs map[uuid.UUID]jobs.Job
-	err  error // when set, every call fails with it
+	mu      sync.Mutex
+	jobs    map[uuid.UUID]jobs.Job
+	err     error // when set, every call fails with it
+	workers []jobs.Worker
+}
+
+func (f *fakeStore) ListWorkers(context.Context, int) ([]jobs.Worker, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.workers, f.err
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{jobs: map[uuid.UUID]jobs.Job{}} }
@@ -265,5 +272,36 @@ func TestSubmitJobPriority(t *testing.T) {
 		if got.Priority != want {
 			t.Errorf("%s: priority = %d, want %d", body, got.Priority, want)
 		}
+	}
+}
+
+func TestListWorkers(t *testing.T) {
+	store := newFakeStore()
+	store.workers = []jobs.Worker{
+		{ID: "w-full", Status: jobs.WorkerActive, Concurrency: 2, RunningJobs: 2},
+		{ID: "w-idle", Status: jobs.WorkerActive, Concurrency: 4, RunningJobs: 1},
+		{ID: "w-dead", Status: jobs.WorkerDead, Concurrency: 4, RunningJobs: 1},
+	}
+	rec := do(NewHandler(fakePinger{}, store, quiet), "GET", "/workers", "")
+	if rec.Code != 200 {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body)
+	}
+	var resp listWorkersResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]workerView{}
+	for _, w := range resp.Workers {
+		got[w.ID] = w
+	}
+	if w := got["w-full"]; !w.Busy || w.FreeSlots != 0 {
+		t.Errorf("w-full = %+v, want busy with 0 free", w)
+	}
+	if w := got["w-idle"]; w.Busy || w.FreeSlots != 3 {
+		t.Errorf("w-idle = %+v, want 3 free", w)
+	}
+	// A dead worker offers no capacity, whatever its counters say.
+	if w := got["w-dead"]; w.Busy || w.FreeSlots != 0 {
+		t.Errorf("w-dead = %+v, want no free slots and not busy", w)
 	}
 }

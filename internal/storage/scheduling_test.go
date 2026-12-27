@@ -41,7 +41,7 @@ func drain(t *testing.T, store *JobStore, types []string, p scheduler.Policy) []
 	t.Helper()
 	var order []uuid.UUID
 	for {
-		j, ok, err := store.Claim(context.Background(), "w1", types, p)
+		j, ok, err := store.Claim(context.Background(), claimReq("w1", types, p))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +163,7 @@ func TestPolicyClaimsConcurrentlyNoDuplicates(t *testing.T) {
 			for w := range 20 {
 				wg.Go(func() {
 					for {
-						j, ok, err := store.Claim(context.Background(), fmt.Sprint("w", w), []string{"a"}, p)
+						j, ok, err := store.Claim(context.Background(), claimReq(fmt.Sprint("w", w), []string{"a"}, p))
 						if err != nil {
 							t.Error(err)
 							return

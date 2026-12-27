@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -17,6 +18,17 @@ import (
 // Phase 3 tests exercise claiming mechanics, which are policy-independent;
 // they use FIFO. Policy ordering is tested in scheduling_test.go.
 var fifo = scheduler.Policy{Kind: scheduler.FIFO}
+
+// testLease is long enough that no lease expires during a test unless the
+// test backdates it on purpose.
+const testLease = time.Minute
+
+func claimReq(workerID string, types []string, p scheduler.Policy) scheduler.ClaimRequest {
+	return scheduler.ClaimRequest{WorkerID: workerID, Types: types, Policy: p, Lease: testLease}
+}
+
+// holdOf is the lease hold a successful claim returned.
+func holdOf(j jobs.Job) jobs.LeaseHold { return jobs.LeaseHold{JobID: j.ID, Attempt: j.Attempt} }
 
 func createJobs(t *testing.T, store *JobStore, typ string, n int) []uuid.UUID {
 	t.Helper()
@@ -40,7 +52,7 @@ func TestClaimOldestFirst(t *testing.T) {
 	ids := createJobs(t, store, "noop", 3)
 
 	for i, want := range ids {
-		j, ok, err := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+		j, ok, err := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 		if err != nil || !ok {
 			t.Fatalf("claim %d: ok=%v err=%v", i, ok, err)
 		}
@@ -51,7 +63,7 @@ func TestClaimOldestFirst(t *testing.T) {
 			t.Errorf("claimed job not marked running by w1: %+v", j)
 		}
 	}
-	if _, ok, err := store.Claim(ctx, "w1", []string{"noop"}, fifo); ok || err != nil {
+	if _, ok, err := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo)); ok || err != nil {
 		t.Errorf("empty queue: ok=%v err=%v, want false, nil", ok, err)
 	}
 }
@@ -62,11 +74,11 @@ func TestClaimOnlyRequestedTypes(t *testing.T) {
 	createJobs(t, store, "video.encode", 1)
 	email := createJobs(t, store, "email.send", 1)
 
-	j, ok, err := store.Claim(ctx, "w1", []string{"email.send", "sms.send"}, fifo)
+	j, ok, err := store.Claim(ctx, claimReq("w1", []string{"email.send", "sms.send"}, fifo))
 	if err != nil || !ok || j.ID != email[0] {
 		t.Fatalf("got %v ok=%v err=%v, want the email job", j.ID, ok, err)
 	}
-	if _, ok, _ := store.Claim(ctx, "w1", []string{"email.send"}, fifo); ok {
+	if _, ok, _ := store.Claim(ctx, claimReq("w1", []string{"email.send"}, fifo)); ok {
 		t.Error("claimed a job type this worker did not ask for")
 	}
 }
@@ -89,7 +101,7 @@ func TestClaimConcurrentlyNoDuplicates(t *testing.T) {
 		worker := "w" + string(rune('a'+w))
 		wg.Go(func() {
 			for {
-				j, ok, err := store.Claim(context.Background(), worker, []string{"noop"}, fifo)
+				j, ok, err := store.Claim(context.Background(), claimReq(worker, []string{"noop"}, fifo))
 				if err != nil {
 					t.Error(err)
 					return
@@ -132,13 +144,13 @@ func TestCompleteAndFail(t *testing.T) {
 	ctx := context.Background()
 	createJobs(t, store, "noop", 2)
 
-	a, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
-	b, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+	a, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
+	b, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
-	if err := store.Complete(ctx, a.ID, "w1"); err != nil {
+	if err := store.Complete(ctx, holdOf(a), "w1"); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if err := store.Fail(ctx, b.ID, "w1", "smtp: connection refused"); err != nil {
+	if err := store.Fail(ctx, holdOf(b), "w1", "smtp: connection refused"); err != nil {
 		t.Fatalf("fail: %v", err)
 	}
 
@@ -158,23 +170,23 @@ func TestTransitionsRequireOwnership(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+	j, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
 	for name, err := range map[string]error{
-		"complete by other": store.Complete(ctx, j.ID, "w2"),
-		"fail by other":     store.Fail(ctx, j.ID, "w2", "x"),
-		"release by other":  store.Release(ctx, j.ID, "w2"),
-		"unknown job":       store.Complete(ctx, uuid.Must(uuid.NewV7()), "w1"),
+		"complete by other": store.Complete(ctx, holdOf(j), "w2"),
+		"fail by other":     store.Fail(ctx, holdOf(j), "w2", "x"),
+		"release by other":  store.Release(ctx, holdOf(j), "w2"),
+		"unknown job":       store.Complete(ctx, jobs.LeaseHold{JobID: uuid.Must(uuid.NewV7()), Attempt: 1}, "w1"),
 	} {
 		if !errors.Is(err, jobs.ErrNotOwner) {
 			t.Errorf("%s: err = %v, want ErrNotOwner", name, err)
 		}
 	}
 
-	if err := store.Complete(ctx, j.ID, "w1"); err != nil {
+	if err := store.Complete(ctx, holdOf(j), "w1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Fail(ctx, j.ID, "w1", "late"); !errors.Is(err, jobs.ErrNotOwner) {
+	if err := store.Fail(ctx, holdOf(j), "w1", "late"); !errors.Is(err, jobs.ErrNotOwner) {
 		t.Errorf("fail after complete: err = %v, want ErrNotOwner", err)
 	}
 	if got, _ := store.Get(ctx, j.ID); got.Status != jobs.StatusSucceeded {
@@ -186,16 +198,16 @@ func TestReleaseReturnsJobToQueue(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+	j, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
-	if err := store.Release(ctx, j.ID, "w1"); err != nil {
+	if err := store.Release(ctx, holdOf(j), "w1"); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := store.Get(ctx, j.ID)
 	if got.Status != jobs.StatusPending || got.WorkerID != nil || got.StartedAt != nil {
 		t.Errorf("released job = %+v", got)
 	}
-	again, ok, _ := store.Claim(ctx, "w2", []string{"noop"}, fifo)
+	again, ok, _ := store.Claim(ctx, claimReq("w2", []string{"noop"}, fifo))
 	if !ok || again.ID != j.ID {
 		t.Error("released job could not be claimed again")
 	}
@@ -220,11 +232,11 @@ func TestLongErrorIsTruncated(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+	j, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
 	// Multi-byte characters so a naive byte cut would produce invalid UTF-8.
 	huge := strings.Repeat("é", maxErrorBytes)
-	if err := store.Fail(ctx, j.ID, "w1", huge); err != nil {
+	if err := store.Fail(ctx, holdOf(j), "w1", huge); err != nil {
 		t.Fatalf("fail with huge error: %v", err)
 	}
 	got, _ := store.Get(ctx, j.ID)

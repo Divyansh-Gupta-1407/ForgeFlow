@@ -49,6 +49,14 @@ type Config struct {
 
 	// SchedulerPolicy picks the next job: fifo, priority or aging.
 	SchedulerPolicy scheduler.Policy
+
+	// Leases (Phase 5). A claimed job belongs to its worker for
+	// LeaseDuration; the worker renews every HeartbeatInterval. Recovery
+	// sweeps every RecoveryInterval, so a crashed worker's jobs return to the
+	// queue within about LeaseDuration + RecoveryInterval.
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
+	RecoveryInterval  time.Duration
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -101,6 +109,19 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg.SchedulerPolicy, err = scheduler.Parse(str(getenv, "FORGEFLOW_SCHEDULER_POLICY", string(scheduler.Aging)), agingInterval)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("FORGEFLOW_SCHEDULER_POLICY: %w", err))
+	}
+
+	cfg.LeaseDuration, err = duration(getenv, "FORGEFLOW_LEASE_DURATION", 30*time.Second)
+	errs = append(errs, err)
+	cfg.HeartbeatInterval, err = duration(getenv, "FORGEFLOW_HEARTBEAT_INTERVAL", 10*time.Second)
+	errs = append(errs, err)
+	cfg.RecoveryInterval, err = duration(getenv, "FORGEFLOW_RECOVERY_INTERVAL", 10*time.Second)
+	errs = append(errs, err)
+	// At least two renewal chances per lease, so a single slow or failed
+	// heartbeat does not cost a worker all of its jobs.
+	if cfg.LeaseDuration < 2*cfg.HeartbeatInterval {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_LEASE_DURATION (%s) must be at least 2 × FORGEFLOW_HEARTBEAT_INTERVAL (%s)",
+			cfg.LeaseDuration, cfg.HeartbeatInterval))
 	}
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {

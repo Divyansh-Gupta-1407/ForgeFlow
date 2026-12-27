@@ -32,6 +32,7 @@ func NewHandler(db Pinger, store JobStore, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /jobs", jh.submit)
 	mux.HandleFunc("GET /jobs", jh.list)
 	mux.HandleFunc("GET /jobs/{id}", jh.get)
+	mux.HandleFunc("GET /workers", jh.listWorkers)
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

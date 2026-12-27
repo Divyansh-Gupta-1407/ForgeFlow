@@ -23,7 +23,7 @@ internal/config/  Environment-based configuration
 internal/storage/ PostgreSQL access (the only package that imports pgx)
 internal/api/     HTTP handlers
 internal/scheduler/ Scheduling policy definitions (fifo, priority, aging)
-internal/...      recovery (later phases)
+internal/recovery/ Sweeper that requeues jobs with expired leases
 migrations/       SQL schema migrations (from Phase 2)
 docker/           docker-compose for local infrastructure
 config/           Example configuration files
@@ -66,6 +66,9 @@ curl -s localhost:8080/jobs/<id>
 
 # List jobs, newest first; pass next_cursor back as ?before= for the next page
 curl -s 'localhost:8080/jobs?status=pending&limit=20'
+
+# Workers: who is alive, busy or free
+curl -s localhost:8080/workers | jq '.workers[] | {id, status, running_jobs, free_slots}'
 ```
 
 ## Workers
@@ -81,6 +84,15 @@ Demo job types registered by the worker:
 | `sleep` | `{"duration_ms": 2000}` | succeeds after the delay |
 | `fail` | `{"message": "..."}` | fails with the message |
 | `panic` | – | panics (recovered; job marked failed) |
+
+### Leases and crash recovery
+
+Each claimed job is leased to its worker for `FORGEFLOW_LEASE_DURATION` (30s)
+and renewed every `FORGEFLOW_HEARTBEAT_INTERVAL` (10s). Every worker also
+sweeps every `FORGEFLOW_RECOVERY_INTERVAL` (10s) and requeues jobs whose
+lease expired, so a crashed worker's jobs run again within about 40s. Each
+claim increments the job's `attempt`, and a worker whose lease was lost can
+no longer change the job (fencing).
 
 ### Scheduling policies
 

@@ -8,7 +8,8 @@
 | 2. Job Management API | ✅ Complete (2026-12-18) |
 | 3. Job Execution Engine | ✅ Complete (2026-12-26) |
 | 4. Job Scheduling Engine | ✅ Complete (2026-12-27) |
-| 5. Worker Management & Lease System | Not started; waiting for explicit go-ahead |
+| 5. Worker Management & Lease System | ✅ Complete (2026-12-27) |
+| 6. Retry Mechanism & Dead Letter Queue | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -19,8 +20,67 @@ FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forge
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
-Test count at end of Phase 4: 37 unit + 21 PostgreSQL integration (58 total), plus `BenchmarkClaimDecision`:
+Test count at end of Phase 5: 47 unit + 28 PostgreSQL integration (75 total), plus `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 5: Worker Management & Lease System ✅
+
+### How it works
+```
+claim ──▶ attempt = attempt+1 (fencing token), lease_expires_at = now()+30s
+  │
+  ├─ heartbeat every 10s: ONE batched UPDATE renews all live holds (id, attempt)
+  │     renewal rejected  ──▶ cancel handler (ErrLeaseLost), record nothing
+  │     renewals failing  ──▶ self-fence after 30s from last successful send
+  │
+  ├─ complete/fail/release: WHERE id AND attempt AND worker_id AND status='running'
+  │
+recovery sweep (every worker, every 10s):
+  running AND lease_expires_at < now()  ──▶ pending, last_error = why   (SKIP LOCKED)
+  workers silent for > lease            ──▶ status 'dead'
+```
+
+### Evidence (real processes; demo timings lease 6s / heartbeat 2s / sweep 1s)
+| Scenario | Result |
+|---|---|
+| `doomed` job stuck since Phase 3 | recovered on first sweep; finished as attempt 2 by `rescuer` |
+| `kill -9` mid-job | B owned the job 6.1 s after the kill (about one lease); succeeded as attempt 2; A marked `dead` |
+| `SIGSTOP` 10 s (zombie) | H took over as attempt 2; on waking, Z tried to **complete** attempt 1 and **fencing rejected it**; final row: H, attempt 2 |
+| Removing `attempt = $2` from Complete | zombie test fails: stale attempt overwrote the running attempt 2 as `succeeded` |
+
+### Acceptance criteria
+- [x] Migration 0004: `attempt`, `lease_expires_at`, `jobs_running_has_lease`, recovery index, `workers` table; legacy running rows made recoverable
+- [x] Claim issues a lease on the DB clock and increments `attempt`
+- [x] Complete/Fail/Release/Renew fenced by attempt, including against the same worker id
+- [x] Batched lease renewal; rejected renewal cancels the handler with `ErrLeaseLost`, nothing recorded
+- [x] Self-fencing when renewals fail, measured from send time (unit test: cancels at about one lease)
+- [x] Handlers stuck past their timeout stop being renewed
+- [x] Recovery sweep in every worker: 8 concurrent sweepers × 200 jobs, each recovered exactly once
+- [x] Worker registry: register/upsert, heartbeat, stopped on graceful exit, dead when silent; `GET /workers` with `free_slots`/`busy`
+- [x] Config validated: lease ≥ 2 × heartbeat
+- [x] `go vet` and `go test -race` pass
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Time source | Postgres `now()` for every lease | No clock skew between worker machines |
+| Fencing token | monotonic `attempt` per job | `worker_id` alone can't tell a zombie slot from the same worker's new claim |
+| Renewal granularity | per job, batched per worker | Per-job leases let one stuck handler expire alone; batching keeps it one query per tick |
+| Who recovers | every worker, no leader | Atomic SKIP LOCKED update needs no election; recovery runs whenever any worker is up |
+| Lease lapsed but not yet recovered | original holder may still complete | Its result is valid if nobody took over; fencing rejects it if someone did |
+| Self-fence base | time the request was sent | Postgres computed expiry after that, so the local deadline is never later than the DB's |
+| Registry | bookkeeping only | Correctness rests on the job row (attempt + lease), never on `workers` |
+| Retry limits | not here | Recovery always requeues; limits, backoff and DLQ are Phase 6 |
+
+### Known limitations
+- **Poison jobs loop forever:** a job that crashes every worker is requeued indefinitely (Phase 6 adds max attempts and a DLQ).
+- **At-least-once:** in the zombie run, the work executed twice (Z#1 and H#2). Side effects need Phase 7 idempotency.
+- Self-fencing is best-effort (a frozen process can't act on time). The DB fence is the guarantee, as the zombie run showed.
+- Worst-case detection is about lease + sweep interval (40 s with defaults); shorter leases mean more heartbeat writes.
+- Heartbeat writes are one UPDATE per worker per tick (plus one registry UPDATE); fine for hundreds of workers, worth batching beyond that.
+- `last_error` keeps the recovery reason even after a later attempt succeeds (useful history, but possibly surprising).
 
 ---
 
@@ -130,7 +190,7 @@ worker process (cmd/worker)            PostgreSQL
 | Panics | recovered per job, stack logged, `panic: …` stored | One bad handler mustn't crash the process and its other jobs |
 
 ### Known limitations (handled by later phases)
-- **A crashed worker's job stays `running` forever** (seen in scenario C). Phase 5 adds leases, heartbeats and a recovery sweep. One such row (`type=sleep`, `worker_id=doomed`) was left in the dev database for Phase 5 to recover.
+- ~~A crashed worker's job stays `running` forever~~ — fixed in Phase 5 (the `doomed` row was recovered).
 - A released or recovered job runs again: **at-least-once**. Handlers with side effects need Phase 7 idempotency.
 - No retries: one failure is final (Phase 6).
 - FIFO only; no priority (Phase 4).

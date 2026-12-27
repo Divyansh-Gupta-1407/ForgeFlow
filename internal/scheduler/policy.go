@@ -101,3 +101,13 @@ func (p Policy) String() string {
 	}
 	return string(p.Kind)
 }
+
+// ClaimRequest is a worker slot asking for its next job.
+type ClaimRequest struct {
+	WorkerID string
+	Types    []string // only jobs of these types
+	Policy   Policy   // which of them comes first
+	// Lease is how long the claimer owns the job before it must renew
+	// (heartbeat). Measured on the database clock.
+	Lease time.Duration
+}

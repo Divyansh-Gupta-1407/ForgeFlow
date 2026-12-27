@@ -198,7 +198,7 @@ func TestListNewestFirstWithPagination(t *testing.T) {
 		ids = append(ids, j.ID)
 	}
 	// Mark one job as running directly; Phase 2 has no API for that.
-	if _, err := pool.Exec(ctx, "UPDATE jobs SET status='running', worker_id='w1', started_at=now() WHERE id=$1", ids[3]); err != nil {
+	if _, err := pool.Exec(ctx, "UPDATE jobs SET status='running', worker_id='w1', started_at=now(), attempt=1, lease_expires_at=now()+interval '1 minute' WHERE id=$1", ids[3]); err != nil {
 		t.Fatal(err)
 	}
 

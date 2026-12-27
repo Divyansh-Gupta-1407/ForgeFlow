@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"forgeflow/internal/config"
+	"forgeflow/internal/recovery"
 	"forgeflow/internal/storage"
 	"forgeflow/internal/worker"
 )
@@ -50,16 +51,29 @@ func run() error {
 	}
 	defer pool.Close()
 
-	p := worker.New(storage.NewJobStore(pool), worker.Config{
-		WorkerID:        cfg.WorkerID,
-		Concurrency:     cfg.WorkerConcurrency,
-		Policy:          cfg.SchedulerPolicy,
-		PollInterval:    cfg.WorkerPollInterval,
-		MaxPollInterval: cfg.WorkerMaxPollInterval,
-		JobTimeout:      cfg.JobTimeout,
-		DrainTimeout:    cfg.ShutdownTimeout,
+	store := storage.NewJobStore(pool)
+	p := worker.New(store, worker.Config{
+		WorkerID:          cfg.WorkerID,
+		Concurrency:       cfg.WorkerConcurrency,
+		Policy:            cfg.SchedulerPolicy,
+		PollInterval:      cfg.WorkerPollInterval,
+		MaxPollInterval:   cfg.WorkerMaxPollInterval,
+		JobTimeout:        cfg.JobTimeout,
+		DrainTimeout:      cfg.ShutdownTimeout,
+		LeaseDuration:     cfg.LeaseDuration,
+		HeartbeatInterval: cfg.HeartbeatInterval,
 	}, log)
 	registerDemoHandlers(p)
+
+	// Every worker also sweeps for jobs abandoned by dead workers. It stops
+	// as soon as shutdown begins: other workers keep sweeping.
+	sweeper := recovery.New(store, recovery.Config{
+		Interval:         cfg.RecoveryInterval,
+		WorkerStaleAfter: cfg.LeaseDuration,
+	}, log)
+	sweepDone := make(chan struct{})
+	go func() { sweeper.Run(ctx); close(sweepDone) }()
+	defer func() { <-sweepDone }()
 
 	// Run blocks until ctx is cancelled (SIGINT/SIGTERM) and in-flight jobs
 	// have drained or been released.

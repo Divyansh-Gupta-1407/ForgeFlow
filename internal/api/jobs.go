@@ -21,6 +21,7 @@ type JobStore interface {
 	Create(ctx context.Context, j jobs.Job) (jobs.Job, error)
 	Get(ctx context.Context, id uuid.UUID) (jobs.Job, error)
 	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, error)
+	ListWorkers(ctx context.Context, limit int) ([]jobs.Worker, error)
 }
 
 const (
@@ -206,4 +207,35 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	var b errorBody
 	b.Error.Code, b.Error.Message = code, msg
 	writeJSON(w, status, b)
+}
+
+type listWorkersResponse struct {
+	Workers []workerView `json:"workers"`
+}
+
+// workerView adds the derived "is it busy?" answer operators actually ask.
+type workerView struct {
+	jobs.Worker
+	FreeSlots int  `json:"free_slots"`
+	Busy      bool `json:"busy"` // every slot occupied
+}
+
+// listWorkers handles GET /workers: active workers first, then recently
+// stopped or dead ones.
+func (h *jobHandlers) listWorkers(w http.ResponseWriter, r *http.Request) {
+	list, err := h.store.ListWorkers(r.Context(), maxListLimit)
+	if err != nil {
+		h.internalError(w, "list workers", err)
+		return
+	}
+	resp := listWorkersResponse{Workers: make([]workerView, 0, len(list))}
+	for _, wk := range list {
+		v := workerView{Worker: wk}
+		if wk.Status == jobs.WorkerActive {
+			v.FreeSlots = max(wk.Concurrency-wk.RunningJobs, 0)
+			v.Busy = v.FreeSlots == 0
+		}
+		resp.Workers = append(resp.Workers, v)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

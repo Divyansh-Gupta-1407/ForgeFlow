@@ -141,3 +141,22 @@ func TestLoadSchedulerPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLeaseSettings(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LeaseDuration != 30*time.Second || cfg.HeartbeatInterval != 10*time.Second || cfg.RecoveryInterval != 10*time.Second {
+		t.Errorf("lease defaults = %s/%s/%s, want 30s/10s/10s", cfg.LeaseDuration, cfg.HeartbeatInterval, cfg.RecoveryInterval)
+	}
+	cfg, err = Load(env(map[string]string{
+		"FORGEFLOW_LEASE_DURATION": "6s", "FORGEFLOW_HEARTBEAT_INTERVAL": "2s", "FORGEFLOW_RECOVERY_INTERVAL": "1s",
+	}))
+	if err != nil || cfg.LeaseDuration != 6*time.Second || cfg.HeartbeatInterval != 2*time.Second || cfg.RecoveryInterval != time.Second {
+		t.Errorf("overrides: %+v %v", cfg, err)
+	}
+	if _, err := Load(env(map[string]string{"FORGEFLOW_LEASE_DURATION": "15s", "FORGEFLOW_HEARTBEAT_INTERVAL": "10s"})); err == nil {
+		t.Error("lease < 2 × heartbeat must be rejected")
+	}
+}

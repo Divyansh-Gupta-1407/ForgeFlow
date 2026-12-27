@@ -57,6 +57,11 @@ type Job struct {
 	StartedAt  *time.Time `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	LastError  *string    `json:"last_error,omitempty"`
+
+	// Lease fields (Phase 5). Attempt counts claims and is the fencing
+	// token: writes about a running job must quote the attempt they hold.
+	Attempt        int        `json:"attempt"`
+	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an

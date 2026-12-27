@@ -20,63 +20,108 @@ import (
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// fakeStore is an in-memory queue that records every outcome.
+// fakeStore is an in-memory queue that records every outcome. Knobs let
+// tests simulate a database that rejects renewals (lease recovered by
+// someone else) or cannot be reached at all.
 type fakeStore struct {
 	mu        sync.Mutex
 	queue     []jobs.Job
 	claimErrs int // fail this many Claim calls first
-	sawTypes  []string
-	sawPolicy scheduler.Policy
+	sawReq    scheduler.ClaimRequest
 	completed []uuid.UUID
 	failed    map[uuid.UUID]string
 	released  []uuid.UUID
+
+	renewErr  error // when set, RenewLeases fails
+	rejectAll bool  // when set, RenewLeases renews nothing
+	renewals  map[uuid.UUID][]time.Time
+
+	registered   *jobs.Worker
+	touches      int
+	deregistered bool
 }
 
 func newFakeStore(js ...jobs.Job) *fakeStore {
-	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}}
+	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}, renewals: map[uuid.UUID][]time.Time{}}
 }
 
-func (f *fakeStore) Claim(_ context.Context, _ string, types []string, policy scheduler.Policy) (jobs.Job, bool, error) {
+func (f *fakeStore) Claim(_ context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sawTypes = types
-	f.sawPolicy = policy
+	f.sawReq = req
 	if f.claimErrs > 0 {
 		f.claimErrs--
 		return jobs.Job{}, false, errors.New("connection reset")
 	}
 	for i, j := range f.queue {
-		if slices.Contains(types, j.Type) {
+		if slices.Contains(req.Types, j.Type) {
 			f.queue = slices.Delete(f.queue, i, i+1)
+			j.Attempt++
 			return j, true, nil
 		}
 	}
 	return jobs.Job{}, false, nil
 }
 
-func (f *fakeStore) Complete(_ context.Context, id uuid.UUID, _ string) error {
+func (f *fakeStore) Complete(_ context.Context, h jobs.LeaseHold, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.completed = append(f.completed, id)
+	f.completed = append(f.completed, h.JobID)
 	return nil
 }
 
-func (f *fakeStore) Fail(_ context.Context, id uuid.UUID, _, reason string) error {
+func (f *fakeStore) Fail(_ context.Context, h jobs.LeaseHold, _, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.failed[id] = reason
+	f.failed[h.JobID] = reason
 	return nil
 }
 
-func (f *fakeStore) Release(_ context.Context, id uuid.UUID, _ string) error {
+func (f *fakeStore) Release(_ context.Context, h jobs.LeaseHold, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.released = append(f.released, id)
+	f.released = append(f.released, h.JobID)
 	return nil
 }
 
-// finished reports how many jobs have reached any final outcome.
-func (f *fakeStore) finished() int {
+func (f *fakeStore) RenewLeases(_ context.Context, _ string, holds []jobs.LeaseHold, _ time.Duration) ([]jobs.LeaseHold, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return nil, f.renewErr
+	}
+	if f.rejectAll {
+		return nil, nil
+	}
+	for _, h := range holds {
+		f.renewals[h.JobID] = append(f.renewals[h.JobID], time.Now())
+	}
+	return holds, nil
+}
+
+func (f *fakeStore) RegisterWorker(_ context.Context, w jobs.Worker) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.registered = &w
+	return nil
+}
+
+func (f *fakeStore) TouchWorker(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.touches++
+	return nil
+}
+
+func (f *fakeStore) DeregisterWorker(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deregistered = true
+	return nil
+}
+
+// outcomes reports how many jobs have had an outcome recorded.
+func (f *fakeStore) outcomes() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.completed) + len(f.failed) + len(f.released)
@@ -97,6 +142,7 @@ func testConfig() Config {
 		Policy:       scheduler.Policy{Kind: scheduler.Aging, AgingInterval: time.Minute},
 		PollInterval: 5 * time.Millisecond, MaxPollInterval: 20 * time.Millisecond,
 		JobTimeout: time.Second, DrainTimeout: time.Second,
+		LeaseDuration: time.Second, HeartbeatInterval: 100 * time.Millisecond,
 	}
 }
 
@@ -130,7 +176,7 @@ func TestOutcomes(t *testing.T) {
 	p.Register("boom", func(context.Context, jobs.Job) error { panic("nil map write") })
 	p.Register("slow", func(ctx context.Context, _ jobs.Job) error { <-ctx.Done(); return ctx.Err() })
 
-	if err := runUntil(t, p, func() bool { return store.finished() == 4 }); err != nil {
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 4 }); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if !slices.Equal(store.completed, []uuid.UUID{ok.ID}) {
@@ -157,14 +203,15 @@ func TestClaimsOnlyRegisteredTypes(t *testing.T) {
 	p.Register("email.send", func(context.Context, jobs.Job) error { return nil })
 	p.Register("sms.send", func(context.Context, jobs.Job) error { return nil })
 
-	if err := runUntil(t, p, func() bool { return store.finished() == 1 }); err != nil {
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(store.sawTypes, []string{"email.send", "sms.send"}) {
-		t.Errorf("claimed types = %v", store.sawTypes)
+	if !slices.Equal(store.sawReq.Types, []string{"email.send", "sms.send"}) {
+		t.Errorf("claimed types = %v", store.sawReq.Types)
 	}
-	if store.sawPolicy != testConfig().Policy {
-		t.Errorf("claimed with policy %v, want the configured %v", store.sawPolicy, testConfig().Policy)
+	if store.sawReq.Policy != testConfig().Policy || store.sawReq.Lease != testConfig().LeaseDuration ||
+		store.sawReq.WorkerID != "test-worker" {
+		t.Errorf("claim request = %+v, want configured policy, lease and worker id", store.sawReq)
 	}
 	if len(store.queue) != 1 || store.queue[0].Type != "video.encode" {
 		t.Errorf("video job should remain queued, queue = %v", store.queue)
@@ -197,7 +244,7 @@ func TestConcurrencyLimit(t *testing.T) {
 	})
 
 	start := time.Now()
-	if err := runUntil(t, p, func() bool { return store.finished() == 12 }); err != nil {
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 12 }); err != nil {
 		t.Fatal(err)
 	}
 	if peak.Load() != 4 {
@@ -217,7 +264,7 @@ func TestSurvivesClaimErrors(t *testing.T) {
 	p := New(store, testConfig(), quiet)
 	p.Register("ok", func(context.Context, jobs.Job) error { return nil })
 
-	if err := runUntil(t, p, func() bool { return store.finished() == 1 }); err != nil {
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 1 }); err != nil {
 		t.Fatal(err)
 	}
 }

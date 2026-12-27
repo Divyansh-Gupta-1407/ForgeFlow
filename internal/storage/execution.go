@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"forgeflow/internal/jobs"
@@ -39,17 +38,28 @@ const maxErrorBytes = 4 << 10
 // Under contention, SKIP LOCKED means "the best job nobody else is claiming
 // right now", so concurrent claims are only approximately in policy order.
 // That is inherent to parallel dequeueing, not specific to ForgeFlow.
-func (s *JobStore) Claim(ctx context.Context, workerID string, types []string, policy scheduler.Policy) (jobs.Job, bool, error) {
-	pick, args, err := pickQuery(policy)
+func (s *JobStore) Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error) {
+	if req.Lease <= 0 {
+		return jobs.Job{}, false, fmt.Errorf("claim job: lease must be positive, got %s", req.Lease)
+	}
+	pick, policyArgs, err := pickQuery(req.Policy)
 	if err != nil {
 		return jobs.Job{}, false, err
 	}
-	row := s.pool.QueryRow(ctx, `
+	args := append([]any{req.WorkerID, req.Types}, policyArgs...)
+	args = append(args, req.Lease.Seconds())
+	leaseParam := len(args)
+
+	// attempt = attempt + 1 issues this claim's fencing token. The lease is
+	// computed from the database clock, like every lease comparison.
+	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE jobs
-		SET status = 'running', worker_id = $1, started_at = now(), updated_at = now()
-		WHERE id = (`+pick+`)
-		RETURNING `+jobColumns,
-		append([]any{workerID, types}, args...)...)
+		SET status = 'running', worker_id = $1, started_at = now(), updated_at = now(),
+		    attempt = attempt + 1,
+		    lease_expires_at = now() + make_interval(secs => $%d)
+		WHERE id = (%s)
+		RETURNING %s`, leaseParam, pick, jobColumns),
+		args...)
 	j, err := scanJob(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return jobs.Job{}, false, nil
@@ -106,40 +116,55 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 	return "", nil, fmt.Errorf("claim job: unsupported scheduling policy %q", p.Kind)
 }
 
-// Complete marks a running job owned by workerID as succeeded.
-func (s *JobStore) Complete(ctx context.Context, id uuid.UUID, workerID string) error {
+// The transitions below are fenced: they apply only if the job is still
+// running under this worker AND under the same attempt (fencing token) the
+// worker was given when it claimed. See finish.
+
+// Complete marks the held job as succeeded.
+func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error {
 	return s.finish(ctx, "complete", `
-		UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now()
-		WHERE id = $1 AND status = 'running' AND worker_id = $2`, id, workerID)
+		UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),
+		       lease_expires_at = NULL
+		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
+		h.JobID, h.Attempt, workerID)
 }
 
-// Fail marks a running job owned by workerID as failed, recording why.
-func (s *JobStore) Fail(ctx context.Context, id uuid.UUID, workerID, reason string) error {
+// Fail marks the held job as failed, recording why.
+func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID, reason string) error {
 	return s.finish(ctx, "fail", `
-		UPDATE jobs SET status = 'failed', finished_at = now(), updated_at = now(), last_error = $3
-		WHERE id = $1 AND status = 'running' AND worker_id = $2`, id, workerID, truncate(reason, maxErrorBytes))
+		UPDATE jobs SET status = 'failed', finished_at = now(), updated_at = now(),
+		       lease_expires_at = NULL, last_error = $4
+		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
+		h.JobID, h.Attempt, workerID, truncate(reason, maxErrorBytes))
 }
 
-// Release hands a running job owned by workerID back to the queue untouched,
-// e.g. when the worker is shutting down before the job could finish.
-func (s *JobStore) Release(ctx context.Context, id uuid.UUID, workerID string) error {
+// Release hands the held job back to the queue untouched, e.g. when the
+// worker is shutting down before the job could finish. attempt is NOT
+// decremented: fencing tokens only ever increase.
+func (s *JobStore) Release(ctx context.Context, h jobs.LeaseHold, workerID string) error {
 	return s.finish(ctx, "release", `
-		UPDATE jobs SET status = 'pending', worker_id = NULL, started_at = NULL, updated_at = now()
-		WHERE id = $1 AND status = 'running' AND worker_id = $2`, id, workerID)
+		UPDATE jobs SET status = 'pending', worker_id = NULL, started_at = NULL,
+		       lease_expires_at = NULL, updated_at = now()
+		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
+		h.JobID, h.Attempt, workerID)
 }
 
-// finish runs one ownership-guarded transition. The WHERE clause is the
-// guard: "only if the job is still running and still mine". If anything else
-// has happened to the row (finished, released, or, from Phase 5, reclaimed by
-// another worker after our lease expired), zero rows match and we report
-// ErrNotOwner instead of silently overwriting someone else's state.
+// finish runs one fenced transition. The WHERE clause is the guard: "only if
+// the job is still running, still mine, and still the attempt I was given".
+// If the lease expired and the job was recovered and re-claimed (by another
+// worker, or by this same worker in another slot), the attempt no longer
+// matches, zero rows are updated, and we report ErrNotOwner instead of
+// overwriting the newer attempt's state.
+//
+// Note: an expired-but-not-yet-recovered lease still passes this guard. If
+// nobody has taken the job over, the original holder's result is valid.
 func (s *JobStore) finish(ctx context.Context, op, sql string, args ...any) error {
 	tag, err := s.pool.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("%s job: %w", op, err)
 	}
 	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%s job %v: %w", op, args[0], jobs.ErrNotOwner)
+		return fmt.Errorf("%s job %v (attempt %v): %w", op, args[0], args[1], jobs.ErrNotOwner)
 	}
 	return nil
 }

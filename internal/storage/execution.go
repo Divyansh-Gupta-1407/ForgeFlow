@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"forgeflow/internal/jobs"
@@ -120,20 +121,49 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 // running under this worker AND under the same attempt (fencing token) the
 // worker was given when it claimed. See finish.
 
-// Complete marks the held job as succeeded.
+// Complete marks the held job as succeeded. If the job belongs to a
+// workflow, the same transaction counts the success on the workflow and
+// releases the dependent jobs this success unblocked; Complete returns their
+// types, so the caller can wake workers for them.
 //
 // Complete, Fail and Release are idempotent: repeating a call that already
 // took effect returns success (and, for Fail, the same outcome) instead of
 // ErrNotOwner. This matters when the database commits the UPDATE but the
 // reply is lost (connection reset, timeout): the worker cannot tell that
 // apart from a failed write, so it retries, and the retry must not report
-// "someone else owns this job" about a job it just finished.
-func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error {
-	return s.finish(ctx, "complete", h, []jobs.Status{jobs.StatusSucceeded}, `
-		UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),
-		       lease_expires_at = NULL
-		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
-		h.JobID, h.Attempt, workerID)
+// "someone else owns this job" about a job it just finished. A repeated
+// Complete does not release children again: the fenced UPDATE matches no
+// row the second time, so the workflow part does not run.
+func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID string) ([]string, error) {
+	var released []string
+	done := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var workflowID *uuid.UUID
+		err := tx.QueryRow(ctx, `
+			UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),
+			       lease_expires_at = NULL
+			WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'
+			RETURNING workflow_id`,
+			h.JobID, h.Attempt, workerID).Scan(&workflowID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		done = true
+		if workflowID != nil {
+			released, err = completeInWorkflow(ctx, tx, h.JobID, *workflowID)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("complete job: %w", err)
+	}
+	if done {
+		return released, nil
+	}
+	return nil, s.checkEarlierWrite(ctx, "complete", h, []jobs.Status{jobs.StatusSucceeded})
 }
 
 // Fail records a failed attempt of the held job and decides what happens
@@ -145,9 +175,16 @@ func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID stri
 // Deciding in SQL (rather than reading the row, deciding in Go, then
 // writing) means there is no window in which another process could change
 // failure_count between the read and the write.
+//
+// If the job is dead-lettered and belongs to a workflow, the same
+// transaction fails the workflow and skips everything downstream of the job.
 func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID string, f jobs.Failure, b jobs.Backoff) (jobs.FailOutcome, error) {
 	giveUp := "($5::bool OR failure_count + 1 >= max_attempts)"
-	row := s.pool.QueryRow(ctx, `
+	var out jobs.FailOutcome
+	found := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var workflowID *uuid.UUID
+		err := tx.QueryRow(ctx, `
 		UPDATE jobs SET
 			failure_count    = failure_count + 1,
 			last_error       = $4,
@@ -160,12 +197,23 @@ func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID string, 
 			lease_expires_at = NULL,
 			updated_at       = now()
 		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'
-		RETURNING status, failure_count, max_attempts, run_after`,
-		h.JobID, h.Attempt, workerID, truncate(f.Reason, maxErrorBytes), f.Permanent,
-		b.Base.Seconds(), b.Max.Seconds())
-	var out jobs.FailOutcome
-	err := row.Scan(&out.Status, &out.FailureCount, &out.MaxAttempts, &out.RunAfter)
-	if errors.Is(err, pgx.ErrNoRows) {
+		RETURNING status, failure_count, max_attempts, run_after, workflow_id`,
+			h.JobID, h.Attempt, workerID, truncate(f.Reason, maxErrorBytes), f.Permanent,
+			b.Base.Seconds(), b.Max.Seconds()).
+			Scan(&out.Status, &out.FailureCount, &out.MaxAttempts, &out.RunAfter, &workflowID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		if out.Status == jobs.StatusFailed && workflowID != nil {
+			_, err = propagateFailure(ctx, tx, []uuid.UUID{h.JobID}, []uuid.UUID{*workflowID})
+		}
+		return err
+	})
+	if err == nil && !found {
 		// Retry of a Fail that already landed? Then the job is still at our
 		// attempt (nobody has claimed it since) in one of Fail's outcomes.
 		// Recovery can produce the same state for the same attempt (our
@@ -228,8 +276,16 @@ func (s *JobStore) finish(ctx context.Context, op string, h jobs.LeaseHold, targ
 	if tag.RowsAffected() > 0 {
 		return nil
 	}
+	return s.checkEarlierWrite(ctx, op, h, target)
+}
+
+// checkEarlierWrite is called when a fenced transition matched no row. It
+// reports success if the job is still at the hold's attempt and already in
+// the transition's target state (an earlier try of this same write landed),
+// and ErrNotOwner otherwise.
+func (s *JobStore) checkEarlierWrite(ctx context.Context, op string, h jobs.LeaseHold, target []jobs.Status) error {
 	var done bool
-	err = s.pool.QueryRow(ctx,
+	err := s.pool.QueryRow(ctx,
 		"SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1 AND attempt = $2 AND status = ANY($3))",
 		h.JobID, h.Attempt, target).Scan(&done)
 	if err != nil {

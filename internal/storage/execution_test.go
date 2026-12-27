@@ -33,6 +33,9 @@ var testBackoff = jobs.Backoff{Base: time.Second, Max: time.Minute}
 // failErr drops Fail's outcome where a test only cares about the error.
 func failErr(_ jobs.FailOutcome, err error) error { return err }
 
+// completeErr drops the released job types Complete returns.
+func completeErr(_ []string, err error) error { return err }
+
 // holdOf is the lease hold a successful claim returned.
 func holdOf(j jobs.Job) jobs.LeaseHold { return jobs.LeaseHold{JobID: j.ID, Attempt: j.Attempt} }
 
@@ -153,7 +156,7 @@ func TestCompleteAndFail(t *testing.T) {
 	a, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 	b, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
-	if err := store.Complete(ctx, holdOf(a), "w1"); err != nil {
+	if err := completeErr(store.Complete(ctx, holdOf(a), "w1")); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	// Permanent, so it is final now; retry paths are tested in retry_test.go.
@@ -180,17 +183,17 @@ func TestTransitionsRequireOwnership(t *testing.T) {
 	j, _, _ := store.Claim(ctx, claimReq("w1", []string{"noop"}, fifo))
 
 	for name, err := range map[string]error{
-		"complete by other": store.Complete(ctx, holdOf(j), "w2"),
+		"complete by other": completeErr(store.Complete(ctx, holdOf(j), "w2")),
 		"fail by other":     failErr(store.Fail(ctx, holdOf(j), "w2", jobs.Failure{Reason: "x"}, testBackoff)),
 		"release by other":  store.Release(ctx, holdOf(j), "w2"),
-		"unknown job":       store.Complete(ctx, jobs.LeaseHold{JobID: uuid.Must(uuid.NewV7()), Attempt: 1}, "w1"),
+		"unknown job":       completeErr(store.Complete(ctx, jobs.LeaseHold{JobID: uuid.Must(uuid.NewV7()), Attempt: 1}, "w1")),
 	} {
 		if !errors.Is(err, jobs.ErrNotOwner) {
 			t.Errorf("%s: err = %v, want ErrNotOwner", name, err)
 		}
 	}
 
-	if err := store.Complete(ctx, holdOf(j), "w1"); err != nil {
+	if err := completeErr(store.Complete(ctx, holdOf(j), "w1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := failErr(store.Fail(ctx, holdOf(j), "w1", jobs.Failure{Reason: "late"}, testBackoff)); !errors.Is(err, jobs.ErrNotOwner) {

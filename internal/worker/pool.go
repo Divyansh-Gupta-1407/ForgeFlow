@@ -61,7 +61,8 @@ type Store interface {
 	StepStore
 
 	Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error)
-	Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error
+	// Complete returns the types of workflow jobs its success released.
+	Complete(ctx context.Context, h jobs.LeaseHold, workerID string) ([]string, error)
 	Fail(ctx context.Context, h jobs.LeaseHold, workerID string, f jobs.Failure, b jobs.Backoff) (jobs.FailOutcome, error)
 	Release(ctx context.Context, h jobs.LeaseHold, workerID string) error
 	RenewLeases(ctx context.Context, workerID string, holds []jobs.LeaseHold, lease time.Duration) ([]jobs.LeaseHold, error)
@@ -388,11 +389,22 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 	case err == nil:
 		// Even if our lease lapsed meanwhile, try: the fenced UPDATE
 		// succeeds if nobody took the job over, and is rejected if they did.
-		storeErr = p.record(f, log, "complete", func(ctx context.Context) error {
-			return p.store.Complete(ctx, hold, p.cfg.WorkerID)
+		var released []string
+		storeErr = p.record(f, log, "complete", func(ctx context.Context) (err error) {
+			released, err = p.store.Complete(ctx, hold, p.cfg.WorkerID)
+			return err
 		})
 		if storeErr == nil {
 			log.Info("job succeeded", "duration", elapsed.String())
+			// Dependents this success unblocked (workflows, Phase 9) are
+			// claimable now; wake workers for them instead of waiting for a
+			// poll. (A retried write whose first try landed reports none: the
+			// fallback poll covers that rare case.)
+			if p.cfg.Notifier != nil {
+				for _, t := range released {
+					p.cfg.Notifier.Notify(execCtx, t)
+				}
+			}
 		}
 	case errors.Is(leaseCause, ErrLeaseLost):
 		// We no longer own the job; another attempt may be running it.

@@ -78,7 +78,11 @@ func (s *JobStore) RenewLeases(ctx context.Context, workerID string, holds []job
 // what fences off the worker that lost it if that worker comes back.
 func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int, b jobs.Backoff) ([]jobs.RecoveredJob, error) {
 	giveUp := "(j.failure_count + 1 >= j.max_attempts)"
-	rows, err := s.pool.Query(ctx, `
+	var recovered []jobs.RecoveredJob
+	// One transaction: a job dead-lettered here must fail its workflow and
+	// skip its downstream jobs atomically with it (see workflows.go).
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 		WITH expired AS (
 			SELECT id, worker_id, attempt, lease_expires_at FROM jobs
 			WHERE status = 'running' AND lease_expires_at < now()
@@ -99,12 +103,27 @@ func (s *JobStore) RecoverExpiredLeases(ctx context.Context, limit int, b jobs.B
 			                          e.attempt, e.lease_expires_at, e.worker_id)
 		FROM expired e
 		WHERE j.id = e.id
-		RETURNING j.id, j.type, e.worker_id, e.attempt, e.lease_expires_at, j.status`,
-		limit, b.Base.Seconds(), b.Max.Seconds())
-	if err != nil {
-		return nil, fmt.Errorf("recover expired leases: %w", err)
-	}
-	recovered, err := pgx.CollectRows(rows, pgx.RowToStructByPos[jobs.RecoveredJob])
+		RETURNING j.id, j.type, e.worker_id, e.attempt, e.lease_expires_at, j.status, j.workflow_id`,
+			limit, b.Base.Seconds(), b.Max.Seconds())
+		if err != nil {
+			return err
+		}
+		recovered, err = pgx.CollectRows(rows, pgx.RowToStructByPos[jobs.RecoveredJob])
+		if err != nil {
+			return err
+		}
+		var dead, workflows []uuid.UUID
+		for _, r := range recovered {
+			if r.Outcome == jobs.StatusFailed && r.WorkflowID != nil {
+				dead = append(dead, r.ID)
+				workflows = append(workflows, *r.WorkflowID)
+			}
+		}
+		if len(dead) > 0 {
+			_, err = propagateFailure(ctx, tx, dead, workflows)
+		}
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("recover expired leases: %w", err)
 	}
@@ -134,19 +153,46 @@ func (s *JobStore) PromoteDueRetries(ctx context.Context, limit int) (int, error
 // RequeueFailed replays a job from the dead-letter queue: back to pending
 // with a fresh retry budget. last_error is kept as history. attempt is
 // untouched (fencing tokens only increase).
+//
+// For a job in a workflow, the same transaction un-skips its descendants
+// (those with no other dead-lettered ancestor) and resumes the workflow.
 func (s *JobStore) RequeueFailed(ctx context.Context, id uuid.UUID) (jobs.Job, error) {
-	row := s.pool.QueryRow(ctx, `
-		UPDATE jobs SET status = 'pending', failure_count = 0, finished_at = NULL,
-		       worker_id = NULL, started_at = NULL, run_after = NULL, updated_at = now()
-		WHERE id = $1 AND status = 'failed'
-		RETURNING `+jobColumns, id)
-	j, err := scanJob(row)
+	// workflow_id never changes, so reading it before the transaction is
+	// safe; it is needed first to take the workflow lock before touching the
+	// job (lock order, see workflows.go).
+	var workflowID *uuid.UUID
+	err := s.pool.QueryRow(ctx, "SELECT workflow_id FROM jobs WHERE id = $1", id).Scan(&workflowID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Distinguish "no such job" from "job exists but is not failed".
-		if _, getErr := s.Get(ctx, id); errors.Is(getErr, jobs.ErrNotFound) {
-			return jobs.Job{}, jobs.ErrNotFound
+		return jobs.Job{}, jobs.ErrNotFound
+	}
+	if err != nil {
+		return jobs.Job{}, fmt.Errorf("requeue job %s: %w", id, err)
+	}
+
+	var j jobs.Job
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if workflowID != nil {
+			if err := lockWorkflow(ctx, tx, *workflowID); err != nil {
+				return err
+			}
 		}
-		return jobs.Job{}, jobs.ErrNotRetryable
+		var err error
+		j, err = scanJob(tx.QueryRow(ctx,
+			`UPDATE jobs SET `+requeueSet+` WHERE id = $1 AND status = 'failed' RETURNING `+jobColumns, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return jobs.ErrNotRetryable // exists (checked above) but is not failed
+		}
+		if err != nil || workflowID == nil {
+			return err
+		}
+		if _, err := unskip(ctx, tx, *workflowID); err != nil {
+			return err
+		}
+		_, err = refreshWorkflowStatus(ctx, tx, *workflowID)
+		return err
+	})
+	if errors.Is(err, jobs.ErrNotRetryable) {
+		return jobs.Job{}, err
 	}
 	if err != nil {
 		return jobs.Job{}, fmt.Errorf("requeue job %s: %w", id, err)

@@ -17,7 +17,7 @@ Distributed workflow & job execution engine.
 cmd/api/          HTTP API server binary
 cmd/worker/       Worker process binary
 cmd/migrate/      Applies database migrations
-internal/jobs/    Job domain model and validation
+internal/jobs/    Job and workflow domain model, validation, DAG checks
 internal/worker/  Execution engine: worker pool, claim/execute/record loop
 internal/config/  Environment-based configuration
 internal/storage/ PostgreSQL access (the only package that imports pgx)
@@ -82,6 +82,46 @@ curl -s -X POST localhost:8080/jobs/<id>/retry
 # Workers: who is alive, busy or free
 curl -s localhost:8080/workers | jq '.workers[] | {id, status, running_jobs, free_slots}'
 ```
+
+## Workflows (DAGs of jobs)
+
+A workflow is a set of jobs submitted together, where a job can wait for
+others (`depends_on`, by name). Independent jobs run in parallel; a job runs
+only after **all** of its dependencies succeeded.
+
+```bash
+# extract -> (left, right in parallel) -> merge. 202 Accepted, Location: /workflows/{id}
+curl -s -X POST localhost:8080/workflows -d '{"name": "nightly", "jobs": [
+  {"name": "extract", "type": "sleep", "payload": {"duration_ms": 300}},
+  {"name": "left",    "type": "sleep", "payload": {"duration_ms": 300}, "depends_on": ["extract"]},
+  {"name": "right",   "type": "sleep", "payload": {"duration_ms": 300}, "depends_on": ["extract"]},
+  {"name": "merge",   "type": "noop",  "depends_on": ["left", "right"]}]}'
+
+# Status, per-status counts, and every job with its dependencies
+curl -s localhost:8080/workflows/<id> | jq '{status, job_counts, jobs: [.jobs[] | {name, status, depends_on}]}'
+curl -s 'localhost:8080/workflows?status=failed'       # newest first, keyset pagination
+curl -s -X POST localhost:8080/workflows/<id>/retry     # replay all its dead-lettered jobs
+```
+
+- Each job takes the usual `type`, `payload`, `priority` and `max_attempts`.
+  Limits: 500 jobs per workflow, 50 dependencies per job, 1 MiB per request.
+- The whole DAG is validated before anything is stored: unknown or duplicate
+  names, self-dependencies and cycles are rejected with 422, a cycle as the
+  cycle itself (`a → b → a`). Then it is stored in one transaction.
+- Job states: `blocked` (waiting for dependencies) → `pending` → … as for any
+  job. A job's `pending_deps` counts the dependencies still unfinished.
+- **Failure policy:** when a job is dead-lettered, everything downstream of it
+  becomes `skipped` and the workflow `failed`; independent branches keep
+  running. Replaying the job (`POST /jobs/{id}/retry`, or `/workflows/{id}/retry`
+  for all of them) un-skips its descendants and the workflow resumes; jobs
+  that already succeeded are not run again. A transient failure with retries
+  left changes nothing: dependents just keep waiting.
+- `Idempotency-Key` works as for `POST /jobs`. A resubmission counts as the
+  same request when it describes the same DAG (payload key order, spacing and
+  `depends_on` order do not matter).
+- Release is transactional: the success of a job and the release of the jobs
+  it unblocked commit together, so no crash can lose a release. Measured on
+  this VM: a dependent starts 6-16 ms after its last dependency finished.
 
 ## Workers
 

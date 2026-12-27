@@ -12,7 +12,8 @@
 | 6. Retry Mechanism & Dead Letter Queue | ✅ Complete (2026-12-27) |
 | 7. Idempotency & Execution Reliability | ✅ Complete (2026-12-27) |
 | 8. Redis Integration & Distributed Coordination | ✅ Complete (2026-12-27) |
-| 9. DAG-Based Workflow Orchestration | Not started; waiting for explicit go-ahead |
+| 9. DAG-Based Workflow Orchestration | ✅ Complete (2026-12-27) |
+| 10. Monitoring & Observability | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -24,8 +25,89 @@ FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL` / `FORGEFLOW_TEST_REDIS_URL`, the PostgreSQL / Redis integration tests are skipped.
-Test count at end of Phase 8: 79 unit + 41 PostgreSQL + 9 Redis integration (129 total), plus `BenchmarkClaimDecision`:
+Test count at end of Phase 9: 92 unit + 54 PostgreSQL + 9 Redis integration (155 top-level tests, 217 with subtests), plus `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 9: DAG-Based Workflow Orchestration ✅
+
+### Model
+A workflow is a set of ordinary jobs (same claiming, leases, retries, idempotency) plus dependency edges:
+
+| Piece | Where | Purpose |
+|---|---|---|
+| `workflows` row | status (`running`/`succeeded`/`failed`), `total_jobs`, `succeeded_jobs`, idempotency key + request hash | O(1) completion detection; the lock that serialises DAG changes within one workflow |
+| `jobs.workflow_id`, `jobs.name` | unique per workflow | `depends_on` refers to names |
+| `jobs.pending_deps` | counter of unfinished dependencies | `blocked` exactly while > 0 (CHECK constraint) |
+| `job_dependencies(job_id, depends_on)` | edge table, indexed by `depends_on` | "children of the job that just succeeded"; written once, never changed, so acyclicity checked at submission holds forever |
+| `blocked` / `skipped` statuses | kept out of `pending` | claim queries and their indexes never see a job that cannot run (same reason as `retrying`) |
+
+| Event | Same transaction does |
+|---|---|
+| Job succeeds | workflow `succeeded_jobs + 1` (→ `succeeded` at total); children's `pending_deps - 1`; those reaching 0 → `pending`; their types returned so the worker publishes wake-ups |
+| Job dead-lettered (by its worker **or** by lease recovery) | workflow → `failed`; recursive CTE skips every blocked job downstream |
+| Job replayed (`POST /jobs/{id}/retry`, or all of them via `POST /workflows/{id}/retry`) | skipped jobs with no other dead ancestor → `blocked` with `pending_deps` recomputed, layer by layer; workflow back to `running` if nothing else is dead |
+| Transient failure (retries left) | nothing: dependents keep waiting |
+
+### Design evidence
+| Experiment | Result |
+|---|---|
+| Fan-in release, 2 parents finishing at once (barrier between their updates and the check), 200 trials | naive "are all my parents succeeded?" check: **child stranded in 186/200**; atomic counter decrement: **0/200** |
+| Same naive check inside the real code (mutation), 40-parent fan-in × 25 rounds | **not caught**: the workflow row lock already serialises completions. With the lock removed too: stranded in every round (`blocked:40`). Both protections are kept; the counter does not depend on the lock |
+| Completion throughput, 16 goroutines, shuffled (medians of 5) | standalone ~1,500/s; 100 workflows × 4 jobs ~650/s; one workflow × 400 jobs ~510/s. The lock costs ~20%; most of the gap is the transaction (5 round trips, 2 extra row writes) |
+| `Complete` latency, sequential | standalone p50 1.1 ms; workflow job p50 2.1 ms |
+| Release query plan | 797 jobs, no stats on edges: seq scan (0.15 ms, cheapest at that size); 200k jobs after ANALYZE: index scans, 0.13 ms |
+
+| Mutation | Caught by |
+|---|---|
+| M1 naive release check | `TestWorkflowRunsInDependencyOrder`, `TestRepeatedCompleteInWorkflowCountsOnce`, `TestReplayRacingCompletionNeverStrandsJob` (via the counter, see above) |
+| M2 replay without the workflow lock | `TestReplayRacingCompletionNeverStrandsJob` (child left blocked on a finished parent) |
+| M3 release also decrements skipped children | `TestReplayRacingCompletionNeverStrandsJob` |
+| M4 un-skip ignores another dead ancestor | `TestReplayKeepsJobWithAnotherDeadParentSkipped` |
+| M5 skip only direct children (no recursion) | 3 tests, incl. `TestRecoveryDeadLetterSkipsDownstream` |
+
+### Evidence (real API + 2 supervised workers + Redis)
+| Scenario | Result |
+|---|---|
+| Diamond extract(300) → left(300), right(300) → merge(100), 5 runs | left/right on **different workers, started ≤ 2 ms apart**; dependents started **6-16 ms** after their last dependency's `finished_at` (20 ms on a cold worker); wall 740-780 ms vs 700 ms critical path (serial: 1000 ms) |
+| a (dies on attempt 1, budget 1) → b → c, plus x(300) → y | a `failed`, b/c `skipped` ("upstream job … failed"), x/y succeeded, workflow `failed`; `POST /jobs/{a}/retry` → a succeeded on attempt 2, b/c ran once, x/y **not re-run**; workflow `succeeded` |
+| root(`crash`, budget 2) → child, plus sibling | worker killed twice, lease recovery dead-lettered root, **child skipped in the same transaction**, sibling succeeded, workflow `failed` |
+| Cycle `a ↔ b` | 422 `jobs: dependency cycle (→ means depends on): a → b → a` |
+| Same workflow twice with one `Idempotency-Key` | same id, second response `Idempotent-Replayed: true` |
+
+### Acceptance criteria
+- [x] Migration 0007: `workflows`, `job_dependencies`, `blocked`/`skipped`, `pending_deps`, constraints for every DAG invariant (tested by `TestWorkflowConstraints`)
+- [x] `POST /workflows` validates names, references, self/duplicate deps, size limits and cycles (reported as the cycle), all before storing; stored atomically (`TestCreateWorkflowIsAtomic`)
+- [x] Blocked jobs are never claimed; a job runs only after all dependencies succeeded; independent jobs run in parallel
+- [x] Release happens in the success's transaction; concurrent parent completions release a child exactly once; a repeated `Complete` neither double-counts nor double-releases
+- [x] Failure policy: dead-letter → downstream skipped (transitively), workflow failed, independent branches continue; also when the dead-lettering comes from lease recovery
+- [x] Replay resumes the workflow without re-running succeeded jobs; jobs with another dead ancestor stay skipped; replay racing a completion never strands a job
+- [x] `GET /workflows/{id}` (one snapshot), `GET /workflows` (keyset, status filter), `POST /workflows/{id}/retry`, `Idempotency-Key` on submission
+- [x] Released dependents wake workers through Redis
+- [x] `go vet` and `go test -race` pass (155 tests)
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Release mechanism | counter decremented in the parent's success transaction | Atomic under concurrency (row lock), O(1) per edge, and cannot be lost by a crash: no reconciler or outbox needed |
+| Concurrency control | per-workflow row lock for every change to blocked/skipped jobs and counters; workflows locked in id order when several | Makes replay's recompute safe against concurrent completions; different workflows never contend; ordered locking prevents deadlock between recovery batches |
+| Failure policy | skip downstream, keep independent branches running | Their work stays valid and is kept for the replay; fail-fast cancellation would waste it. Configurable trigger rules are future work |
+| `skipped` vs `failed` | separate terminal status | A skipped job did not fail and is not in the DLQ; replaying the real failure un-skips it |
+| Edges | table, not `uuid[]` on jobs | The hot lookup is by parent; a btree on `depends_on` serves it directly |
+| Cycle detection | Kahn's algorithm, then walk parents of a left-over node to report one concrete cycle | O(V+E); clients get a fixable error, not just "cycle detected" |
+| Bulk insert | `COPY` for jobs and edges | One round trip for up to 500 jobs + 25k edges |
+| Idempotency for workflows | sha256 of the canonical request (payload keys sorted, numbers verbatim, `depends_on` sorted) | A DAG is too large to compare column by column |
+| Read consistency | `GET /workflows/{id}` in one REPEATABLE READ read-only transaction | Counters and job list from the same snapshot |
+| Scope of dependencies | within one workflow only | Cross-workflow edges would make failure propagation and replay span workflows |
+
+### Known limitations
+- No data passing between jobs: a job cannot read its parents' results (handlers can share data through external storage named in the payload).
+- No cancellation of a workflow, no per-job trigger rules (e.g. "run even if a parent failed"), no conditional branches.
+- Released jobs keep their submission time, so `fifo` and `aging` treat them as having waited since the workflow was submitted (they run ahead of newer standalone jobs).
+- Completing a workflow job costs ~2× a standalone completion (transaction of ~5 round trips); within one workflow completions are serialised (~500/s measured). Candidate for Phase 11: a single-statement version with data-modifying CTEs.
+- A `Complete` retried after a lost reply reports no released jobs, so their wake-up is skipped; the fallback poll picks them up.
+- Workflows are limited to 500 jobs; larger pipelines need to be split.
 
 ---
 

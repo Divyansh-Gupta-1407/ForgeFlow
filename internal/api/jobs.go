@@ -24,6 +24,12 @@ type JobStore interface {
 	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, error)
 	ListWorkers(ctx context.Context, limit int) ([]jobs.Worker, error)
 	RequeueFailed(ctx context.Context, id uuid.UUID) (jobs.Job, error)
+
+	// Workflows (Phase 9).
+	CreateWorkflow(ctx context.Context, plan jobs.WorkflowPlan) (jobs.Workflow, error)
+	GetWorkflow(ctx context.Context, id uuid.UUID) (jobs.Workflow, []jobs.WorkflowJob, error)
+	ListWorkflows(ctx context.Context, f jobs.WorkflowFilter) ([]jobs.Workflow, error)
+	RetryWorkflow(ctx context.Context, id uuid.UUID) (jobs.Workflow, []string, error)
 }
 
 const (
@@ -106,12 +112,10 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 		h.domainError(w, err)
 		return
 	}
-	if keys := r.Header.Values(idempotencyKeyHeader); len(keys) > 0 {
-		if len(keys) > 1 {
-			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", "send at most one Idempotency-Key header")
-			return
-		}
-		if err := job.SetIdempotencyKey(keys[0]); err != nil {
+	if key, ok := idempotencyKey(w, r); !ok {
+		return
+	} else if key != "" {
+		if err := job.SetIdempotencyKey(key); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
 			return
 		}
@@ -141,6 +145,24 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Location", "/jobs/"+created.ID.String())
 	writeJSON(w, http.StatusAccepted, created)
+}
+
+// idempotencyKey returns the request's Idempotency-Key ("" if none). ok is
+// false if the request was answered with an error (more than one key).
+func idempotencyKey(w http.ResponseWriter, r *http.Request) (key string, ok bool) {
+	keys := r.Header.Values(idempotencyKeyHeader)
+	switch len(keys) {
+	case 0:
+		return "", true
+	case 1:
+		if keys[0] == "" {
+			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", "Idempotency-Key must not be empty")
+			return "", false
+		}
+		return keys[0], true
+	}
+	writeError(w, http.StatusBadRequest, "invalid_idempotency_key", "send at most one Idempotency-Key header")
+	return "", false
 }
 
 // get handles GET /jobs/{id}.
@@ -234,6 +256,8 @@ func (h *jobHandlers) domainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_failed", ve.Error())
 	case errors.Is(err, jobs.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "job not found")
+	case errors.Is(err, jobs.ErrWorkflowNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "workflow not found")
 	case errors.Is(err, jobs.ErrNotRetryable):
 		// 409: the request is fine, but the job's current state forbids it.
 		writeError(w, http.StatusConflict, "not_retryable", err.Error())

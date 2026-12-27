@@ -138,7 +138,7 @@ func TestFencingRejectsStaleAttemptFromSameWorker(t *testing.T) {
 
 	stale := holdOf(first)
 	for name, err := range map[string]error{
-		"complete": store.Complete(ctx, stale, "w1"),
+		"complete": completeErr(store.Complete(ctx, stale, "w1")),
 		"fail":     failErr(store.Fail(ctx, stale, "w1", jobs.Failure{Reason: "zombie says it failed"}, testBackoff)),
 		"release":  store.Release(ctx, stale, "w1"),
 	} {
@@ -154,7 +154,7 @@ func TestFencingRejectsStaleAttemptFromSameWorker(t *testing.T) {
 	if got, _ := store.Get(ctx, first.ID); got.Status != jobs.StatusRunning || got.Attempt != 2 {
 		t.Errorf("current attempt disturbed: %+v", got)
 	}
-	if err := store.Complete(ctx, holdOf(second), "w1"); err != nil {
+	if err := completeErr(store.Complete(ctx, holdOf(second), "w1")); err != nil {
 		t.Errorf("current attempt could not complete: %v", err)
 	}
 }

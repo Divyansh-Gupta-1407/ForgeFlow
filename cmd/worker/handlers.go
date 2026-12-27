@@ -8,6 +8,9 @@ package main
 //	fail  {"message": "boom"}             always fails (transient: retried, then dead-lettered)
 //	fail  {"permanent": true}             fails permanently (straight to the dead-letter queue)
 //	flaky {"fail_times": 2}               fails the first N tries, then succeeds
+//	flaky {"fail_attempts": 1}            fails the first N attempts even across dead-letter
+//	                                      replays (which reset the retry count): stands in
+//	                                      for a bug fixed before the job is replayed
 //	panic                                 panics, to show panic recovery
 //	crash                                 kills the whole worker process (poison pill)
 //	charge {"amount": 100, ...}           two steps (charge a fake payment provider, send a
@@ -73,13 +76,17 @@ func registerDemoHandlers(p *worker.Pool, provider *fakePaymentProvider) {
 
 	p.Register("flaky", func(_ context.Context, j jobs.Job) error {
 		var in struct {
-			FailTimes int `json:"fail_times"`
+			FailTimes    int `json:"fail_times"`
+			FailAttempts int `json:"fail_attempts"`
 		}
 		if err := json.Unmarshal(j.Payload, &in); err != nil {
 			return worker.Permanent(fmt.Errorf("invalid payload: %w", err))
 		}
 		if j.FailureCount < in.FailTimes {
 			return fmt.Errorf("flaky failure %d of %d", j.FailureCount+1, in.FailTimes)
+		}
+		if j.Attempt <= in.FailAttempts {
+			return fmt.Errorf("flaky failure on attempt %d of the first %d", j.Attempt, in.FailAttempts)
 		}
 		return nil
 	})

@@ -22,6 +22,7 @@ type RecoveredJob struct {
 	Attempt        int    // the attempt that was abandoned
 	LeaseExpiredAt time.Time
 	Outcome        Status // StatusRetrying, or StatusFailed if its budget was spent
+	WorkflowID     *uuid.UUID
 }
 
 // WorkerStatus is a worker process's lifecycle state in the registry.

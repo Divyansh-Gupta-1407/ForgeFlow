@@ -25,23 +25,31 @@ import (
 //
 // The API creates pending jobs and replays failed ones; workers and the
 // recovery sweeper perform the other transitions.
+//
+// Jobs in a workflow (Phase 9) with unfinished dependencies start blocked:
+//
+//	blocked ──last dependency succeeded──▶ pending ─▶ … (as above)
+//	   │
+//	   └──an upstream job was dead-lettered──▶ skipped ──upstream replayed──▶ blocked
 type Status string
 
 const (
+	StatusBlocked   Status = "blocked" // in a workflow, waiting for dependencies
 	StatusPending   Status = "pending"
 	StatusRunning   Status = "running"
 	StatusRetrying  Status = "retrying" // failed, waiting out its backoff
 	StatusSucceeded Status = "succeeded"
-	StatusFailed    Status = "failed" // terminal; failed jobs form the dead-letter queue
+	StatusFailed    Status = "failed"  // terminal; failed jobs form the dead-letter queue
+	StatusSkipped   Status = "skipped" // terminal; an upstream job failed, so this one can never run
 )
 
 // Statuses lists every status, in lifecycle order.
-var Statuses = []Status{StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed}
+var Statuses = []Status{StatusBlocked, StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed, StatusSkipped}
 
 // Valid reports whether s is a known status.
 func (s Status) Valid() bool {
 	switch s {
-	case StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed:
+	case StatusBlocked, StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed, StatusSkipped:
 		return true
 	}
 	return false
@@ -77,6 +85,13 @@ type Job struct {
 	// any: a resubmission with the same key returns this job instead of
 	// creating another.
 	IdempotencyKey *string `json:"idempotency_key,omitempty"`
+
+	// Workflow fields (Phase 9); nil for standalone jobs. Name is unique
+	// within the workflow. PendingDeps counts dependencies that have not
+	// succeeded yet; it is > 0 exactly while the job is blocked.
+	WorkflowID  *uuid.UUID `json:"workflow_id,omitempty"`
+	Name        *string    `json:"name,omitempty"`
+	PendingDeps int        `json:"pending_deps,omitempty"`
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an
@@ -113,7 +128,8 @@ var ErrNotFound = errors.New("job not found")
 var ErrNotOwner = errors.New("job is not running under this worker")
 
 // ErrNotRetryable is returned when replaying a job that is not in the
-// dead-letter queue (only failed jobs can be replayed).
+// dead-letter queue (only failed jobs can be replayed), or a workflow that
+// has no failed jobs.
 var ErrNotRetryable = errors.New("only failed jobs can be retried")
 
 // ErrIdempotencyConflict is returned when an Idempotency-Key is reused for a

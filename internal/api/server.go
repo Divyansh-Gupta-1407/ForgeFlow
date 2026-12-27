@@ -1,5 +1,5 @@
-// Package api is ForgeFlow's HTTP layer: health probes and the job
-// management endpoints.
+// Package api is ForgeFlow's HTTP layer: health probes, the job management
+// endpoints, and workflows (DAGs of jobs).
 package api
 
 import (
@@ -51,6 +51,10 @@ func NewHandler(db Pinger, store JobStore, log *slog.Logger, opts ...Option) htt
 	mux.HandleFunc("GET /jobs/{id}", jh.get)
 	mux.HandleFunc("POST /jobs/{id}/retry", jh.retry)
 	mux.HandleFunc("GET /workers", jh.listWorkers)
+	mux.HandleFunc("POST /workflows", jh.submitWorkflow)
+	mux.HandleFunc("GET /workflows", jh.listWorkflows)
+	mux.HandleFunc("GET /workflows/{id}", jh.getWorkflow)
+	mux.HandleFunc("POST /workflows/{id}/retry", jh.retryWorkflow)
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

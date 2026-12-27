@@ -26,6 +26,8 @@ type fakeStore struct {
 	jobs    map[uuid.UUID]jobs.Job
 	err     error // when set, every call fails with it
 	workers []jobs.Worker
+
+	workflows map[uuid.UUID]*fakeWorkflow // see workflows_test.go
 }
 
 func (f *fakeStore) RequeueFailed(_ context.Context, id uuid.UUID) (jobs.Job, error) {

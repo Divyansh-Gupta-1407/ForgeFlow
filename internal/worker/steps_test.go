@@ -221,7 +221,7 @@ type fencedStore struct {
 	calls atomic.Int32
 }
 
-func (f *fencedStore) Complete(context.Context, jobs.LeaseHold, string) error {
+func (f *fencedStore) Complete(context.Context, jobs.LeaseHold, string) ([]string, error) {
 	f.calls.Add(1)
-	return jobs.ErrNotOwner
+	return nil, jobs.ErrNotOwner
 }

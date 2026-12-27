@@ -125,7 +125,7 @@ func TestTransitionsAreIdempotent(t *testing.T) {
 
 	a := claimOne(t, store)
 	for i := range 2 {
-		if err := store.Complete(ctx, holdOf(a), "w1"); err != nil {
+		if err := completeErr(store.Complete(ctx, holdOf(a), "w1")); err != nil {
 			t.Fatalf("complete #%d: %v", i+1, err)
 		}
 	}

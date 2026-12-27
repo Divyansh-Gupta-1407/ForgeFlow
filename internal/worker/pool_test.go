@@ -35,7 +35,10 @@ type fakeStore struct {
 	permanent map[uuid.UUID]bool
 	released  []uuid.UUID
 
-	completeErrs  int // fail this many Complete calls first (transient)
+	completeErrs int // fail this many Complete calls first (transient)
+	// releases: job types Complete reports as released by each job's
+	// success (workflow dependents).
+	releases      map[uuid.UUID][]string
 	completeCalls int
 
 	steps     map[string]json.RawMessage // "jobID/name" -> result
@@ -73,16 +76,16 @@ func (f *fakeStore) Claim(_ context.Context, req scheduler.ClaimRequest) (jobs.J
 	return jobs.Job{}, false, nil
 }
 
-func (f *fakeStore) Complete(_ context.Context, h jobs.LeaseHold, _ string) error {
+func (f *fakeStore) Complete(_ context.Context, h jobs.LeaseHold, _ string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.completeCalls++
 	if f.completeErrs > 0 {
 		f.completeErrs--
-		return errors.New("conn reset by peer")
+		return nil, errors.New("conn reset by peer")
 	}
 	f.completed = append(f.completed, h.JobID)
-	return nil
+	return f.releases[h.JobID], nil
 }
 
 func (f *fakeStore) LoadStep(_ context.Context, id uuid.UUID, name string) (json.RawMessage, bool, error) {
@@ -586,5 +589,43 @@ func TestWakeIgnoresForeignTypes(t *testing.T) {
 	}
 	if len(p.wake) != cap(p.wake) {
 		t.Fatalf("%d wake tokens, want them capped at %d", len(p.wake), cap(p.wake))
+	}
+}
+
+type recordingNotifier struct {
+	mu    sync.Mutex
+	types []string
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, t string) {
+	n.mu.Lock()
+	n.types = append(n.types, t)
+	n.mu.Unlock()
+}
+
+func (n *recordingNotifier) seen() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.types)
+}
+
+// A success that unblocks workflow dependents (Phase 9) wakes workers for
+// their types at once; a success that unblocks nothing announces nothing.
+func TestCompletionWakesReleasedDependents(t *testing.T) {
+	parent, loner := job(t, "etl.extract"), job(t, "noop")
+	store := newFakeStore(parent, loner)
+	store.releases = map[uuid.UUID][]string{parent.ID: {"etl.transform", "etl.load"}}
+	n := &recordingNotifier{}
+	cfg := testConfig()
+	cfg.Notifier = n
+	p := New(store, cfg, quiet)
+	p.Register("etl.extract", func(context.Context, jobs.Job) error { return nil })
+	p.Register("noop", func(context.Context, jobs.Job) error { return nil })
+
+	if err := runUntil(t, p, func() bool { return store.outcomes() == 2 }); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.seen(); !slices.Equal(got, []string{"etl.transform", "etl.load"}) {
+		t.Errorf("notified %v, want exactly the released dependents' types", got)
 	}
 }

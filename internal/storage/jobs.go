@@ -22,7 +22,7 @@ func NewJobStore(pool *pgxpool.Pool) *JobStore {
 	return &JobStore{pool: pool}
 }
 
-const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at, max_attempts, failure_count, run_after, idempotency_key"
+const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at, max_attempts, failure_count, run_after, idempotency_key, workflow_id, name, pending_deps"
 
 // Create inserts a new job and returns it as stored, including the
 // database-assigned timestamps.
@@ -140,7 +140,8 @@ func scanJob(row pgx.Row, extra ...any) (jobs.Job, error) {
 	var j jobs.Job
 	dest := append([]any{&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.CreatedAt, &j.UpdatedAt,
 		&j.WorkerID, &j.StartedAt, &j.FinishedAt, &j.LastError, &j.Attempt, &j.LeaseExpiresAt,
-		&j.MaxAttempts, &j.FailureCount, &j.RunAfter, &j.IdempotencyKey}, extra...)
+		&j.MaxAttempts, &j.FailureCount, &j.RunAfter, &j.IdempotencyKey,
+		&j.WorkflowID, &j.Name, &j.PendingDeps}, extra...)
 	err := row.Scan(dest...)
 	return j, err
 }

@@ -7,7 +7,8 @@
 | 1. Development Environment & Project Setup | ✅ Complete (2026-12-18) |
 | 2. Job Management API | ✅ Complete (2026-12-18) |
 | 3. Job Execution Engine | ✅ Complete (2026-12-26) |
-| 4. Job Scheduling Engine | Not started; waiting for explicit go-ahead |
+| 4. Job Scheduling Engine | ✅ Complete (2026-12-27) |
+| 5. Worker Management & Lease System | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -18,7 +19,70 @@ FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forge
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
-Test count at end of Phase 3: 28 unit + 16 PostgreSQL integration (44 total).
+Test count at end of Phase 4: 37 unit + 21 PostgreSQL integration (58 total), plus `BenchmarkClaimDecision`:
+`go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 4: Job Scheduling Engine ✅
+
+### Policies (`FORGEFLOW_SCHEDULER_POLICY`)
+| Policy | Next job | Claim query |
+|---|---|---|
+| `fifo` | smallest id (submission order) | index scan on `jobs_status_id_idx` |
+| `priority` | highest priority, then oldest | index scan on `jobs_pending_priority_idx` |
+| `aging` (default) | highest `priority + wait / FORGEFLOW_AGING_INTERVAL` | oldest job of each of 10 levels (10 index probes), best of those |
+
+Priority is 0–9 (default 5) and set per job with `"priority"` in `POST /jobs`.
+Upper bound on starvation under aging: a priority-p job overtakes fresh p9 work after `(9 − p) × interval`.
+
+### Evidence
+**Cost of one claim decision** (`BenchmarkClaimDecision`; ~1 ms floor = BEGIN/query/ROLLBACK round trips):
+| pending | fifo | priority | aging | aging_naive |
+|---|---|---|---|---|
+| 1k | 1.6 ms | 1.0 ms | 0.7 ms | 2.0 ms |
+| 10k | 1.6 ms | 0.7 ms | 0.8 ms | 13.5 ms |
+| 100k | 1.1 ms | 0.9 ms | 0.8 ms | 136 ms |
+| 1M | 0.7 ms | 0.6 ms | 1.2 ms | **1,668 ms** |
+
+At 1M pending: `aging` touched about 66 pages (10 index probes) in 0.6 ms; `aging_naive` scanned the full table and sorted it on disk (47 MB) in 1,657 ms.
+
+**Scheduling quality** (1 worker slot, 10 p0 jobs then a stream of p9 jobs at about capacity for 8 s):
+| policy | p0 max wait | p9 avg wait |
+|---|---|---|
+| fifo | 0.62 s | 0.48 s |
+| priority | 7.75 s (starved until the stream stopped) | 0.04 s |
+| aging, 500 ms | 4.96 s (predicted 4.5 s + p9 wait) | 0.20 s |
+
+### Acceptance criteria
+- [x] Migration 0003: `priority smallint 0–9 DEFAULT 5` (instant ADD COLUMN) + partial index on pending
+- [x] API accepts optional `priority`; 0 is not confused with "omitted"; out-of-range → 422
+- [x] Policy definitions in Go (`internal/scheduler`), unit tested, including the starvation boundary
+- [x] SQL claim order equals the Go definition for all policies on randomised data (integration test); a broken aging rate is caught by the test
+- [x] Starvation shown under `priority` and prevented under `aging` (deterministic test + real-process experiment)
+- [x] No duplicate claims under 20-way contention for `priority` and `aging`
+- [x] Benchmark: aging cost flat from 1k to 1M pending; naive version linear
+- [x] Policy and aging interval configurable; workers log the policy and each job's queue wait
+- [x] `go vet` and `go test -race` pass
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Priority range | 0–9 | Aging cost = number of levels; 10 is enough for real use |
+| Aging algorithm | best of the oldest job per level | Within a level the oldest always scores highest; exact, works for any `a`, needs no background updates |
+| Rejected: periodic re-scoring job | – | Rewrites every pending row each tick: write amplification, WAL churn, stale scores between ticks |
+| Rejected: expression index on the score | – | Score depends on `now()` and on `a`; an index would fix `a` in the schema |
+| Spec vs implementation | Go spec in `scheduler`, SQL in `storage`, test proves equal | Readable rules; efficient execution |
+| Aging parameter | interval per level (`a = 1/interval`) | Easier to reason about than a raw rate |
+| Index | partial `(priority DESC, created_at, id) WHERE status='pending'` | Serves priority and aging; finished jobs never bloat it |
+
+### Known limitations
+- Under contention, SKIP LOCKED gives "best *unlocked* job", so parallel claims are only approximately in policy order.
+- Aging locks up to 10 candidate rows per claim (`dirtied=9` vs 1); they are released within the same statement.
+- `type = ANY(...)` is applied as an index filter: a worker handling a rare type may step over many other-type rows.
+- All workers should share one policy; mixed policies are allowed but make ordering hard to reason about.
+- The plain `CREATE INDEX` in 0003 blocks writes while it builds; use `CONCURRENTLY` for large production tables (Phase 12).
+- FIFO orders by API-stamped id; aging and priority by DB `created_at`. They agree for a single API instance.
 
 ---
 

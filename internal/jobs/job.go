@@ -48,6 +48,7 @@ type Job struct {
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
 	Status    Status          `json:"status"`
+	Priority  int             `json:"priority"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
 
@@ -66,6 +67,14 @@ const MaxPayloadBytes = 64 << 10 // 64 KiB
 // Lower-case, starts with a letter, dot/underscore/dash separators:
 // "email.send", "report_generate", "image-resize".
 var typePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+
+// Priority bounds: 0 is least urgent, 9 most. Kept small on purpose; see
+// migrations/0003_job_priority.sql.
+const (
+	MinPriority     = 0
+	MaxPriority     = 9
+	DefaultPriority = 5
+)
 
 // ErrNotFound is returned by stores when a job id does not exist.
 var ErrNotFound = errors.New("job not found")
@@ -86,9 +95,13 @@ type ValidationError struct {
 func (e *ValidationError) Error() string { return e.Field + ": " + e.Message }
 
 // New validates a submission and returns a pending Job with a fresh ID.
+// Pass DefaultPriority when the submitter did not choose one.
 // CreatedAt/UpdatedAt are left zero: the database clock is authoritative and
 // fills them on insert.
-func New(jobType string, payload json.RawMessage) (Job, error) {
+func New(jobType string, payload json.RawMessage, priority int) (Job, error) {
+	if priority < MinPriority || priority > MaxPriority {
+		return Job{}, &ValidationError{"priority", fmt.Sprintf("must be between %d and %d", MinPriority, MaxPriority)}
+	}
 	if !typePattern.MatchString(jobType) {
 		return Job{}, &ValidationError{"type",
 			"must be 1-64 chars of a-z, 0-9, '.', '_', '-' and start with a letter"}
@@ -111,7 +124,7 @@ func New(jobType string, payload json.RawMessage) (Job, error) {
 	if err != nil {
 		return Job{}, fmt.Errorf("generate job id: %w", err)
 	}
-	return Job{ID: id, Type: jobType, Payload: payload, Status: StatusPending}, nil
+	return Job{ID: id, Type: jobType, Payload: payload, Status: StatusPending, Priority: priority}, nil
 }
 
 // ListFilter selects a page of jobs, newest first.

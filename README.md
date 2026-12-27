@@ -22,7 +22,8 @@ internal/worker/  Execution engine: worker pool, claim/execute/record loop
 internal/config/  Environment-based configuration
 internal/storage/ PostgreSQL access (the only package that imports pgx)
 internal/api/     HTTP handlers
-internal/...      scheduler, recovery (later phases)
+internal/scheduler/ Scheduling policy definitions (fifo, priority, aging)
+internal/...      recovery (later phases)
 migrations/       SQL schema migrations (from Phase 2)
 docker/           docker-compose for local infrastructure
 config/           Example configuration files
@@ -57,7 +58,8 @@ curl -s localhost:8080/readyz   # {"postgres":"ok","status":"ok"}
 
 ```bash
 # Submit a job -> 202 Accepted, Location: /jobs/{id}
-curl -si -X POST localhost:8080/jobs -d '{"type":"email.send","payload":{"to":"a@b.c"}}'
+# "priority" is optional: 0 (lowest) to 9 (most urgent), default 5.
+curl -si -X POST localhost:8080/jobs -d '{"type":"email.send","priority":7,"payload":{"to":"a@b.c"}}'
 
 # Fetch one job
 curl -s localhost:8080/jobs/<id>
@@ -79,6 +81,14 @@ Demo job types registered by the worker:
 | `sleep` | `{"duration_ms": 2000}` | succeeds after the delay |
 | `fail` | `{"message": "..."}` | fails with the message |
 | `panic` | – | panics (recovered; job marked failed) |
+
+### Scheduling policies
+
+| `FORGEFLOW_SCHEDULER_POLICY` | runs next |
+|---|---|
+| `fifo` | oldest job |
+| `priority` | most urgent job (low priority can starve) |
+| `aging` (default) | highest `priority + wait / FORGEFLOW_AGING_INTERVAL` (default 1m) |
 
 ```bash
 FORGEFLOW_WORKER_ID=worker-A go run ./cmd/worker

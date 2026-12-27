@@ -36,7 +36,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 // newTestDB creates an empty database, returns a pool connected to it, and
 // drops it when the test finishes.
-func newTestDB(t *testing.T) *pgxpool.Pool {
+func newTestDB(t testing.TB) *pgxpool.Pool {
 	t.Helper()
 	adminURL := os.Getenv("FORGEFLOW_TEST_DATABASE_URL")
 	if adminURL == "" {
@@ -74,7 +74,7 @@ func newTestDB(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-func migratedDB(t *testing.T) *pgxpool.Pool {
+func migratedDB(t testing.TB) *pgxpool.Pool {
 	t.Helper()
 	pool := newTestDB(t)
 	if err := Migrate(context.Background(), pool, migrations.FS, quiet); err != nil {
@@ -125,7 +125,7 @@ func TestCreateAndGet(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 
-	j, err := jobs.New("email.send", json.RawMessage(`{"to":  "a@b.c", "n": 1}`))
+	j, err := jobs.New("email.send", json.RawMessage(`{"to":  "a@b.c", "n": 1}`), jobs.DefaultPriority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestCreateAndGet(t *testing.T) {
 
 func TestCreateDuplicateIDFails(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
-	j, _ := jobs.New("noop", nil)
+	j, _ := jobs.New("noop", nil, jobs.DefaultPriority)
 	if _, err := store.Create(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestListNewestFirstWithPagination(t *testing.T) {
 
 	var ids []uuid.UUID
 	for range 7 {
-		j, _ := jobs.New("noop", nil)
+		j, _ := jobs.New("noop", nil, jobs.DefaultPriority)
 		if _, err := store.Create(ctx, j); err != nil {
 			t.Fatal(err)
 		}

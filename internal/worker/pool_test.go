@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"forgeflow/internal/jobs"
+	"forgeflow/internal/scheduler"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -25,6 +26,7 @@ type fakeStore struct {
 	queue     []jobs.Job
 	claimErrs int // fail this many Claim calls first
 	sawTypes  []string
+	sawPolicy scheduler.Policy
 	completed []uuid.UUID
 	failed    map[uuid.UUID]string
 	released  []uuid.UUID
@@ -34,10 +36,11 @@ func newFakeStore(js ...jobs.Job) *fakeStore {
 	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}}
 }
 
-func (f *fakeStore) Claim(_ context.Context, _ string, types []string) (jobs.Job, bool, error) {
+func (f *fakeStore) Claim(_ context.Context, _ string, types []string, policy scheduler.Policy) (jobs.Job, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sawTypes = types
+	f.sawPolicy = policy
 	if f.claimErrs > 0 {
 		f.claimErrs--
 		return jobs.Job{}, false, errors.New("connection reset")
@@ -81,7 +84,7 @@ func (f *fakeStore) finished() int {
 
 func job(t *testing.T, typ string) jobs.Job {
 	t.Helper()
-	j, err := jobs.New(typ, nil)
+	j, err := jobs.New(typ, nil, jobs.DefaultPriority)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +94,7 @@ func job(t *testing.T, typ string) jobs.Job {
 func testConfig() Config {
 	return Config{
 		WorkerID: "test-worker", Concurrency: 2,
+		Policy:       scheduler.Policy{Kind: scheduler.Aging, AgingInterval: time.Minute},
 		PollInterval: 5 * time.Millisecond, MaxPollInterval: 20 * time.Millisecond,
 		JobTimeout: time.Second, DrainTimeout: time.Second,
 	}
@@ -158,6 +162,9 @@ func TestClaimsOnlyRegisteredTypes(t *testing.T) {
 	}
 	if !slices.Equal(store.sawTypes, []string{"email.send", "sms.send"}) {
 		t.Errorf("claimed types = %v", store.sawTypes)
+	}
+	if store.sawPolicy != testConfig().Policy {
+		t.Errorf("claimed with policy %v, want the configured %v", store.sawPolicy, testConfig().Policy)
 	}
 	if len(store.queue) != 1 || store.queue[0].Type != "video.encode" {
 		t.Errorf("video job should remain queued, queue = %v", store.queue)

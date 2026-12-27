@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"forgeflow/internal/scheduler"
 )
 
 func env(m map[string]string) func(string) string {
@@ -108,6 +110,34 @@ func TestLoadRejectsOutOfRangeMaxConns(t *testing.T) {
 	for _, v := range []string{"0", "-1", "5000"} {
 		if _, err := Load(env(map[string]string{"FORGEFLOW_DB_MAX_CONNS": v})); err == nil {
 			t.Errorf("FORGEFLOW_DB_MAX_CONNS=%s: expected error", v)
+		}
+	}
+}
+
+func TestLoadSchedulerPolicy(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SchedulerPolicy.Kind != scheduler.Aging || cfg.SchedulerPolicy.AgingInterval != time.Minute {
+		t.Errorf("default policy = %v, want aging with 1m interval", cfg.SchedulerPolicy)
+	}
+
+	cfg, err = Load(env(map[string]string{"FORGEFLOW_SCHEDULER_POLICY": "priority"}))
+	if err != nil || cfg.SchedulerPolicy.Kind != scheduler.Priority {
+		t.Errorf("priority: %v, %v", cfg.SchedulerPolicy, err)
+	}
+	cfg, err = Load(env(map[string]string{"FORGEFLOW_SCHEDULER_POLICY": "aging", "FORGEFLOW_AGING_INTERVAL": "30s"}))
+	if err != nil || cfg.SchedulerPolicy.AgingInterval != 30*time.Second {
+		t.Errorf("aging 30s: %v, %v", cfg.SchedulerPolicy, err)
+	}
+
+	for _, bad := range []map[string]string{
+		{"FORGEFLOW_SCHEDULER_POLICY": "lifo"},
+		{"FORGEFLOW_AGING_INTERVAL": "0s"},
+	} {
+		if _, err := Load(env(bad)); err == nil {
+			t.Errorf("%v: expected error", bad)
 		}
 	}
 }

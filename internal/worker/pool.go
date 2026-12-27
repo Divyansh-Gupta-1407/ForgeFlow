@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"forgeflow/internal/jobs"
+	"forgeflow/internal/scheduler"
 )
 
 // Handler executes one job. It must respect ctx: when ctx is cancelled
@@ -33,7 +34,7 @@ type Handler func(ctx context.Context, job jobs.Job) error
 
 // Store is the persistence the pool needs. *storage.JobStore implements it.
 type Store interface {
-	Claim(ctx context.Context, workerID string, types []string) (jobs.Job, bool, error)
+	Claim(ctx context.Context, workerID string, types []string, policy scheduler.Policy) (jobs.Job, bool, error)
 	Complete(ctx context.Context, id uuid.UUID, workerID string) error
 	Fail(ctx context.Context, id uuid.UUID, workerID, reason string) error
 	Release(ctx context.Context, id uuid.UUID, workerID string) error
@@ -42,8 +43,9 @@ type Store interface {
 type Config struct {
 	WorkerID        string
 	Concurrency     int
-	PollInterval    time.Duration // first idle wait
-	MaxPollInterval time.Duration // idle wait cap
+	Policy          scheduler.Policy // which pending job to claim next
+	PollInterval    time.Duration    // first idle wait
+	MaxPollInterval time.Duration    // idle wait cap
 	JobTimeout      time.Duration
 	// DrainTimeout is how long Run waits, after shutdown starts, for
 	// in-flight jobs to finish before cancelling them.
@@ -114,7 +116,8 @@ func (p *Pool) Run(ctx context.Context) error {
 	for slot := range p.cfg.Concurrency {
 		wg.Go(func() { p.loop(ctx, execCtx, slot, types) })
 	}
-	p.log.Info("worker pool started", "concurrency", p.cfg.Concurrency, "job_types", types)
+	p.log.Info("worker pool started", "concurrency", p.cfg.Concurrency, "job_types", types,
+		"scheduling_policy", p.cfg.Policy.String())
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -178,15 +181,21 @@ func (p *Pool) loop(ctx, execCtx context.Context, slot int, types []string) {
 func (p *Pool) claim(ctx context.Context, types []string) (jobs.Job, bool, error) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
 	defer cancel()
-	return p.store.Claim(cctx, p.cfg.WorkerID, types)
+	return p.store.Claim(cctx, p.cfg.WorkerID, types, p.cfg.Policy)
 }
 
 func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job) {
 	p.inFlight.Add(1)
 	defer p.inFlight.Add(-1)
 
-	log = log.With("job_id", job.ID, "type", job.Type)
-	log.Info("job started")
+	log = log.With("job_id", job.ID, "type", job.Type, "priority", job.Priority)
+	// Queue wait (submitted -> started) is the number scheduling policies
+	// trade off; logging it per job makes their effect visible.
+	var wait time.Duration
+	if job.StartedAt != nil {
+		wait = job.StartedAt.Sub(job.CreatedAt)
+	}
+	log.Info("job started", "queue_wait", wait.String())
 	start := time.Now()
 
 	jobCtx, cancel := context.WithTimeout(execCtx, p.cfg.JobTimeout)

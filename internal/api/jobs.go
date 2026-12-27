@@ -42,6 +42,9 @@ type jobHandlers struct {
 type submitJobRequest struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+	// Pointer, so "omitted" (use the default) is distinguishable from an
+	// explicit 0 (lowest priority).
+	Priority *int `json:"priority"`
 }
 
 // submit handles POST /jobs.
@@ -66,7 +69,11 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := jobs.New(req.Type, req.Payload)
+	priority := jobs.DefaultPriority
+	if req.Priority != nil {
+		priority = *req.Priority
+	}
+	job, err := jobs.New(req.Type, req.Payload, priority)
 	if err != nil {
 		h.domainError(w, err)
 		return

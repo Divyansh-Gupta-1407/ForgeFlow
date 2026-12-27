@@ -8,7 +8,7 @@ import (
 )
 
 func TestNewValid(t *testing.T) {
-	j, err := New("email.send", json.RawMessage(` {"to":"a@b.c"} `))
+	j, err := New("email.send", json.RawMessage(` {"to":"a@b.c"} `), DefaultPriority)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -25,7 +25,7 @@ func TestNewValid(t *testing.T) {
 
 func TestNewDefaultsEmptyPayload(t *testing.T) {
 	for _, p := range []string{"", "  ", "null"} {
-		j, err := New("noop", json.RawMessage(p))
+		j, err := New("noop", json.RawMessage(p), DefaultPriority)
 		if err != nil {
 			t.Fatalf("payload %q: %v", p, err)
 		}
@@ -38,9 +38,9 @@ func TestNewDefaultsEmptyPayload(t *testing.T) {
 // IDs must be time-ordered: a later job sorts after an earlier one. The list
 // endpoint's "newest first" ordering and keyset pagination depend on this.
 func TestNewIDsAreOrdered(t *testing.T) {
-	prev, _ := New("noop", nil)
+	prev, _ := New("noop", nil, DefaultPriority)
 	for range 1000 {
-		next, _ := New("noop", nil)
+		next, _ := New("noop", nil, DefaultPriority)
 		if strings.Compare(prev.ID.String(), next.ID.String()) >= 0 {
 			t.Fatalf("ids not increasing: %s then %s", prev.ID, next.ID)
 		}
@@ -64,7 +64,7 @@ func TestNewRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := New(tt.jobType, json.RawMessage(tt.payload))
+			_, err := New(tt.jobType, json.RawMessage(tt.payload), DefaultPriority)
 			var ve *ValidationError
 			if !errors.As(err, &ve) {
 				t.Fatalf("err = %v, want *ValidationError", err)
@@ -85,6 +85,22 @@ func TestStatusValid(t *testing.T) {
 	for _, s := range []Status{"", "PENDING", "done"} {
 		if s.Valid() {
 			t.Errorf("%q should be invalid", s)
+		}
+	}
+}
+
+func TestNewPriority(t *testing.T) {
+	for _, p := range []int{MinPriority, DefaultPriority, MaxPriority} {
+		j, err := New("noop", nil, p)
+		if err != nil || j.Priority != p {
+			t.Errorf("priority %d: job=%+v err=%v", p, j, err)
+		}
+	}
+	for _, p := range []int{-1, 10, 100} {
+		_, err := New("noop", nil, p)
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "priority" {
+			t.Errorf("priority %d: err = %v, want priority ValidationError", p, err)
 		}
 	}
 }

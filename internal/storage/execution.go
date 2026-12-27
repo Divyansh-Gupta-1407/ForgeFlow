@@ -10,14 +10,16 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"forgeflow/internal/jobs"
+	"forgeflow/internal/scheduler"
 )
 
 // maxErrorBytes caps last_error. A handler might return a huge error (a whole
 // HTTP response body, a stack trace); we keep enough to debug, not megabytes.
 const maxErrorBytes = 4 << 10
 
-// Claim atomically moves the oldest pending job of one of the given types to
-// running, owned by workerID. ok is false when no such job is available.
+// Claim atomically moves the best pending job (by policy) of one of the
+// given types to running, owned by workerID. ok is false when no such job is
+// available.
 //
 // How it stays correct with many workers claiming at once:
 //
@@ -33,19 +35,21 @@ const maxErrorBytes = 4 << 10
 //
 // The UPDATE and the lock happen in one statement, so the lock is held for
 // microseconds, not for the duration of the job.
-func (s *JobStore) Claim(ctx context.Context, workerID string, types []string) (jobs.Job, bool, error) {
+//
+// Under contention, SKIP LOCKED means "the best job nobody else is claiming
+// right now", so concurrent claims are only approximately in policy order.
+// That is inherent to parallel dequeueing, not specific to ForgeFlow.
+func (s *JobStore) Claim(ctx context.Context, workerID string, types []string, policy scheduler.Policy) (jobs.Job, bool, error) {
+	pick, args, err := pickQuery(policy)
+	if err != nil {
+		return jobs.Job{}, false, err
+	}
 	row := s.pool.QueryRow(ctx, `
 		UPDATE jobs
 		SET status = 'running', worker_id = $1, started_at = now(), updated_at = now()
-		WHERE id = (
-			SELECT id FROM jobs
-			WHERE status = 'pending' AND type = ANY($2)
-			ORDER BY id
-			LIMIT 1
-			FOR UPDATE SKIP LOCKED
-		)
+		WHERE id = (`+pick+`)
 		RETURNING `+jobColumns,
-		workerID, types)
+		append([]any{workerID, types}, args...)...)
 	j, err := scanJob(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return jobs.Job{}, false, nil
@@ -54,6 +58,52 @@ func (s *JobStore) Claim(ctx context.Context, workerID string, types []string) (
 		return jobs.Job{}, false, fmt.Errorf("claim job: %w", err)
 	}
 	return j, true, nil
+}
+
+// pickQuery returns the subquery that selects and locks the next job's id.
+// $1 is the worker id and $2 the job types; extra parameters start at $3.
+// The SQL text is fixed per policy (no user input is interpolated), so each
+// variant becomes one cached prepared statement.
+func pickQuery(p scheduler.Policy) (string, []any, error) {
+	switch p.Kind {
+	case scheduler.FIFO:
+		// Walks jobs_status_id_idx (status, id) from the oldest id.
+		return `SELECT id FROM jobs
+			WHERE status = 'pending' AND type = ANY($2)
+			ORDER BY id
+			LIMIT 1 FOR UPDATE SKIP LOCKED`, nil, nil
+
+	case scheduler.Priority:
+		// Walks jobs_pending_priority_idx (priority DESC, created_at, id).
+		return `SELECT id FROM jobs
+			WHERE status = 'pending' AND type = ANY($2)
+			ORDER BY priority DESC, created_at, id
+			LIMIT 1 FOR UPDATE SKIP LOCKED`, nil, nil
+
+	case scheduler.Aging:
+		// effective = priority + a × wait changes every instant, so no index
+		// can hold it. But within ONE priority level the oldest job always
+		// has the highest effective priority (same base, longest wait). So
+		// the winner is among the oldest job of each level: probe every
+		// level once via jobs_pending_priority_idx (10 cheap index lookups,
+		// whatever the queue depth), then compare those few candidates.
+		//
+		// FOR UPDATE SKIP LOCKED inside the LATERAL locks each level's
+		// candidate; the losers are unlocked when this statement commits,
+		// a few microseconds later.
+		return fmt.Sprintf(`SELECT h.id
+			FROM generate_series(%d, %d) AS lvl(p)
+			CROSS JOIN LATERAL (
+				SELECT id, created_at FROM jobs
+				WHERE status = 'pending' AND priority = lvl.p AND type = ANY($2)
+				ORDER BY created_at, id
+				LIMIT 1 FOR UPDATE SKIP LOCKED
+			) h
+			ORDER BY lvl.p + $3::float8 * extract(epoch FROM now() - h.created_at)::float8 DESC,
+			         h.created_at, h.id
+			LIMIT 1`, jobs.MinPriority, jobs.MaxPriority), []any{p.AgingRate()}, nil
+	}
+	return "", nil, fmt.Errorf("claim job: unsupported scheduling policy %q", p.Kind)
 }
 
 // Complete marks a running job owned by workerID as succeeded.

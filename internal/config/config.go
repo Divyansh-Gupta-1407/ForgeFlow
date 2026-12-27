@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"forgeflow/internal/scheduler"
 )
 
 // Config is shared by every ForgeFlow binary (api, worker). Fields that only
@@ -44,6 +46,9 @@ type Config struct {
 	WorkerMaxPollInterval time.Duration
 	// JobTimeout bounds one job execution.
 	JobTimeout time.Duration
+
+	// SchedulerPolicy picks the next job: fifo, priority or aging.
+	SchedulerPolicy scheduler.Policy
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -90,6 +95,13 @@ func Load(getenv func(string) string) (Config, error) {
 
 	cfg.JobTimeout, err = duration(getenv, "FORGEFLOW_JOB_TIMEOUT", 5*time.Minute)
 	errs = append(errs, err)
+
+	agingInterval, err := duration(getenv, "FORGEFLOW_AGING_INTERVAL", time.Minute)
+	errs = append(errs, err)
+	cfg.SchedulerPolicy, err = scheduler.Parse(str(getenv, "FORGEFLOW_SCHEDULER_POLICY", string(scheduler.Aging)), agingInterval)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("FORGEFLOW_SCHEDULER_POLICY: %w", err))
+	}
 
 	if lvl := getenv("FORGEFLOW_LOG_LEVEL"); lvl != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(lvl)); err != nil {

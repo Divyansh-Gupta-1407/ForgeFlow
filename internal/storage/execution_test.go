@@ -11,13 +11,18 @@ import (
 	"github.com/google/uuid"
 
 	"forgeflow/internal/jobs"
+	"forgeflow/internal/scheduler"
 )
+
+// Phase 3 tests exercise claiming mechanics, which are policy-independent;
+// they use FIFO. Policy ordering is tested in scheduling_test.go.
+var fifo = scheduler.Policy{Kind: scheduler.FIFO}
 
 func createJobs(t *testing.T, store *JobStore, typ string, n int) []uuid.UUID {
 	t.Helper()
 	ids := make([]uuid.UUID, 0, n)
 	for range n {
-		j, err := jobs.New(typ, nil)
+		j, err := jobs.New(typ, nil, jobs.DefaultPriority)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +40,7 @@ func TestClaimOldestFirst(t *testing.T) {
 	ids := createJobs(t, store, "noop", 3)
 
 	for i, want := range ids {
-		j, ok, err := store.Claim(ctx, "w1", []string{"noop"})
+		j, ok, err := store.Claim(ctx, "w1", []string{"noop"}, fifo)
 		if err != nil || !ok {
 			t.Fatalf("claim %d: ok=%v err=%v", i, ok, err)
 		}
@@ -46,7 +51,7 @@ func TestClaimOldestFirst(t *testing.T) {
 			t.Errorf("claimed job not marked running by w1: %+v", j)
 		}
 	}
-	if _, ok, err := store.Claim(ctx, "w1", []string{"noop"}); ok || err != nil {
+	if _, ok, err := store.Claim(ctx, "w1", []string{"noop"}, fifo); ok || err != nil {
 		t.Errorf("empty queue: ok=%v err=%v, want false, nil", ok, err)
 	}
 }
@@ -57,11 +62,11 @@ func TestClaimOnlyRequestedTypes(t *testing.T) {
 	createJobs(t, store, "video.encode", 1)
 	email := createJobs(t, store, "email.send", 1)
 
-	j, ok, err := store.Claim(ctx, "w1", []string{"email.send", "sms.send"})
+	j, ok, err := store.Claim(ctx, "w1", []string{"email.send", "sms.send"}, fifo)
 	if err != nil || !ok || j.ID != email[0] {
 		t.Fatalf("got %v ok=%v err=%v, want the email job", j.ID, ok, err)
 	}
-	if _, ok, _ := store.Claim(ctx, "w1", []string{"email.send"}); ok {
+	if _, ok, _ := store.Claim(ctx, "w1", []string{"email.send"}, fifo); ok {
 		t.Error("claimed a job type this worker did not ask for")
 	}
 }
@@ -84,7 +89,7 @@ func TestClaimConcurrentlyNoDuplicates(t *testing.T) {
 		worker := "w" + string(rune('a'+w))
 		wg.Go(func() {
 			for {
-				j, ok, err := store.Claim(context.Background(), worker, []string{"noop"})
+				j, ok, err := store.Claim(context.Background(), worker, []string{"noop"}, fifo)
 				if err != nil {
 					t.Error(err)
 					return
@@ -127,8 +132,8 @@ func TestCompleteAndFail(t *testing.T) {
 	ctx := context.Background()
 	createJobs(t, store, "noop", 2)
 
-	a, _, _ := store.Claim(ctx, "w1", []string{"noop"})
-	b, _, _ := store.Claim(ctx, "w1", []string{"noop"})
+	a, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
+	b, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
 
 	if err := store.Complete(ctx, a.ID, "w1"); err != nil {
 		t.Fatalf("complete: %v", err)
@@ -153,7 +158,7 @@ func TestTransitionsRequireOwnership(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"})
+	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
 
 	for name, err := range map[string]error{
 		"complete by other": store.Complete(ctx, j.ID, "w2"),
@@ -181,7 +186,7 @@ func TestReleaseReturnsJobToQueue(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"})
+	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
 
 	if err := store.Release(ctx, j.ID, "w1"); err != nil {
 		t.Fatal(err)
@@ -190,7 +195,7 @@ func TestReleaseReturnsJobToQueue(t *testing.T) {
 	if got.Status != jobs.StatusPending || got.WorkerID != nil || got.StartedAt != nil {
 		t.Errorf("released job = %+v", got)
 	}
-	again, ok, _ := store.Claim(ctx, "w2", []string{"noop"})
+	again, ok, _ := store.Claim(ctx, "w2", []string{"noop"}, fifo)
 	if !ok || again.ID != j.ID {
 		t.Error("released job could not be claimed again")
 	}
@@ -215,7 +220,7 @@ func TestLongErrorIsTruncated(t *testing.T) {
 	store := NewJobStore(migratedDB(t))
 	ctx := context.Background()
 	createJobs(t, store, "noop", 1)
-	j, _, _ := store.Claim(ctx, "w1", []string{"noop"})
+	j, _, _ := store.Claim(ctx, "w1", []string{"noop"}, fifo)
 
 	// Multi-byte characters so a naive byte cut would produce invalid UTF-8.
 	huge := strings.Repeat("é", maxErrorBytes)

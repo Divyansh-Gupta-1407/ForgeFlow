@@ -53,6 +53,7 @@ func run() error {
 	p := worker.New(storage.NewJobStore(pool), worker.Config{
 		WorkerID:        cfg.WorkerID,
 		Concurrency:     cfg.WorkerConcurrency,
+		Policy:          cfg.SchedulerPolicy,
 		PollInterval:    cfg.WorkerPollInterval,
 		MaxPollInterval: cfg.WorkerMaxPollInterval,
 		JobTimeout:      cfg.JobTimeout,

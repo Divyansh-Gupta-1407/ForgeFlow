@@ -130,6 +130,9 @@ func TestSubmitJobRejects(t *testing.T) {
 		{"missing type", `{"payload":{}}`, 422, "validation_failed"},
 		{"bad type format", `{"type":"Send Email"}`, 422, "validation_failed"},
 		{"payload not object", `{"type":"noop","payload":[1]}`, 422, "validation_failed"},
+		{"priority too high", `{"type":"noop","priority":10}`, 422, "validation_failed"},
+		{"priority negative", `{"type":"noop","priority":-1}`, 422, "validation_failed"},
+		{"priority not integer", `{"type":"noop","priority":2.5}`, 400, "invalid_json"},
 		{"body too large", big, 413, "body_too_large"},
 	}
 	for _, tt := range tests {
@@ -172,7 +175,7 @@ func TestStoreErrorsAreNotLeaked(t *testing.T) {
 func TestGetJob(t *testing.T) {
 	store := newFakeStore()
 	h := NewHandler(fakePinger{}, store, quiet)
-	j, _ := jobs.New("noop", nil)
+	j, _ := jobs.New("noop", nil, jobs.DefaultPriority)
 	_, _ = store.Create(context.Background(), j)
 
 	if rec := do(h, "GET", "/jobs/"+j.ID.String(), ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), j.ID.String()) {
@@ -190,7 +193,7 @@ func TestListJobsPagination(t *testing.T) {
 	store := newFakeStore()
 	h := NewHandler(fakePinger{}, store, quiet)
 	for range 5 {
-		j, _ := jobs.New("noop", nil)
+		j, _ := jobs.New("noop", nil, jobs.DefaultPriority)
 		_, _ = store.Create(context.Background(), j)
 	}
 
@@ -243,6 +246,24 @@ func TestListJobsRejectsBadParams(t *testing.T) {
 		rec := do(h, "GET", target, "")
 		if rec.Code != 400 || errorCode(t, rec) != code {
 			t.Errorf("%s: status %d body %s, want 400 %s", target, rec.Code, rec.Body, code)
+		}
+	}
+}
+
+func TestSubmitJobPriority(t *testing.T) {
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet)
+	for body, want := range map[string]int{
+		`{"type":"noop"}`:              jobs.DefaultPriority,
+		`{"type":"noop","priority":0}`: 0, // explicit 0 must not become the default
+		`{"type":"noop","priority":9}`: 9,
+	} {
+		rec := do(h, "POST", "/jobs", body)
+		var got jobs.Job
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 202 {
+			t.Fatalf("%s: status %d body %s", body, rec.Code, rec.Body)
+		}
+		if got.Priority != want {
+			t.Errorf("%s: priority = %d, want %d", body, got.Priority, want)
 		}
 	}
 }

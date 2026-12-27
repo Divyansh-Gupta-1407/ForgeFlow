@@ -64,7 +64,11 @@ func run() error {
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		Backoff:           cfg.RetryBackoff,
 	}, log)
-	registerDemoHandlers(p)
+	provider, err := newFakePaymentProvider(ctx, pool)
+	if err != nil {
+		return err
+	}
+	registerDemoHandlers(p, provider)
 
 	// Every worker also sweeps for jobs abandoned by dead workers. It stops
 	// as soon as shutdown begins: other workers keep sweeping.

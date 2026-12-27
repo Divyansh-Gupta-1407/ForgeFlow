@@ -121,8 +121,15 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 // worker was given when it claimed. See finish.
 
 // Complete marks the held job as succeeded.
+//
+// Complete, Fail and Release are idempotent: repeating a call that already
+// took effect returns success (and, for Fail, the same outcome) instead of
+// ErrNotOwner. This matters when the database commits the UPDATE but the
+// reply is lost (connection reset, timeout): the worker cannot tell that
+// apart from a failed write, so it retries, and the retry must not report
+// "someone else owns this job" about a job it just finished.
 func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error {
-	return s.finish(ctx, "complete", `
+	return s.finish(ctx, "complete", h, []jobs.Status{jobs.StatusSucceeded}, `
 		UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),
 		       lease_expires_at = NULL
 		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
@@ -159,6 +166,16 @@ func (s *JobStore) Fail(ctx context.Context, h jobs.LeaseHold, workerID string, 
 	var out jobs.FailOutcome
 	err := row.Scan(&out.Status, &out.FailureCount, &out.MaxAttempts, &out.RunAfter)
 	if errors.Is(err, pgx.ErrNoRows) {
+		// Retry of a Fail that already landed? Then the job is still at our
+		// attempt (nobody has claimed it since) in one of Fail's outcomes.
+		// Recovery can produce the same state for the same attempt (our
+		// lease expired first); either way the failure is counted once.
+		err = s.pool.QueryRow(ctx, `
+			SELECT status, failure_count, max_attempts, run_after FROM jobs
+			WHERE id = $1 AND attempt = $2 AND status IN ('retrying', 'failed')`,
+			h.JobID, h.Attempt).Scan(&out.Status, &out.FailureCount, &out.MaxAttempts, &out.RunAfter)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
 		return out, fmt.Errorf("fail job %s (attempt %d): %w", h.JobID, h.Attempt, jobs.ErrNotOwner)
 	}
 	if err != nil {
@@ -182,7 +199,7 @@ func backoffSQL(baseParam, maxParam int) string {
 // worker is shutting down before the job could finish. attempt is NOT
 // decremented: fencing tokens only ever increase.
 func (s *JobStore) Release(ctx context.Context, h jobs.LeaseHold, workerID string) error {
-	return s.finish(ctx, "release", `
+	return s.finish(ctx, "release", h, []jobs.Status{jobs.StatusPending}, `
 		UPDATE jobs SET status = 'pending', worker_id = NULL, started_at = NULL,
 		       lease_expires_at = NULL, updated_at = now()
 		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'`,
@@ -196,17 +213,32 @@ func (s *JobStore) Release(ctx context.Context, h jobs.LeaseHold, workerID strin
 // matches, zero rows are updated, and we report ErrNotOwner instead of
 // overwriting the newer attempt's state.
 //
-// Note: an expired-but-not-yet-recovered lease still passes this guard. If
+// Zero rows can also mean this exact transition already happened (a retry
+// after a lost reply). The job then still carries our attempt (a newer
+// claim would have incremented it) and is in the transition's target
+// state; that is reported as success.
+//
+// Note: an expired-but-not-yet-recovered lease still passes the guard. If
 // nobody has taken the job over, the original holder's result is valid.
-func (s *JobStore) finish(ctx context.Context, op, sql string, args ...any) error {
+func (s *JobStore) finish(ctx context.Context, op string, h jobs.LeaseHold, target []jobs.Status, sql string, args ...any) error {
 	tag, err := s.pool.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("%s job: %w", op, err)
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%s job %v (attempt %v): %w", op, args[0], args[1], jobs.ErrNotOwner)
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
-	return nil
+	var done bool
+	err = s.pool.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1 AND attempt = $2 AND status = ANY($3))",
+		h.JobID, h.Attempt, target).Scan(&done)
+	if err != nil {
+		return fmt.Errorf("%s job: check for earlier write: %w", op, err)
+	}
+	if done {
+		return nil
+	}
+	return fmt.Errorf("%s job %s (attempt %d): %w", op, h.JobID, h.Attempt, jobs.ErrNotOwner)
 }
 
 // truncate shortens s to at most n bytes without splitting a UTF-8 character

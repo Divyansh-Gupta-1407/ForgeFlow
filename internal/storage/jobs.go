@@ -22,7 +22,7 @@ func NewJobStore(pool *pgxpool.Pool) *JobStore {
 	return &JobStore{pool: pool}
 }
 
-const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at, max_attempts, failure_count, run_after"
+const jobColumns = "id, type, payload, status, priority, created_at, updated_at, worker_id, started_at, finished_at, last_error, attempt, lease_expires_at, max_attempts, failure_count, run_after, idempotency_key"
 
 // Create inserts a new job and returns it as stored, including the
 // database-assigned timestamps.
@@ -30,17 +30,53 @@ const jobColumns = "id, type, payload, status, priority, created_at, updated_at,
 // A single-row INSERT is atomic on its own; no explicit transaction is needed.
 // When this returns nil the row is committed and durable (Postgres has flushed
 // it to the WAL), which is exactly the guarantee "202 Accepted" promises.
+//
+// Idempotent submission: if j has an IdempotencyKey that an existing job
+// already carries, nothing is inserted and Create returns
+//
+//   - the existing job, if it was submitted with the same type, payload,
+//     priority and max_attempts (a retry of the same request). Callers
+//     detect this case by the returned ID differing from j.ID;
+//   - jobs.ErrIdempotencyConflict, if any of those differ.
 func (s *JobStore) Create(ctx context.Context, j jobs.Job) (jobs.Job, error) {
 	row := s.pool.QueryRow(ctx, `
-		INSERT INTO jobs (id, type, payload, status, priority, max_attempts)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO jobs (id, type, payload, status, priority, max_attempts, idempotency_key)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING `+jobColumns,
-		j.ID, j.Type, j.Payload, j.Status, j.Priority, j.MaxAttempts)
+		j.ID, j.Type, j.Payload, j.Status, j.Priority, j.MaxAttempts, j.IdempotencyKey)
 	created, err := scanJob(row)
-	if err != nil {
+	if err == nil {
+		return created, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) || j.IdempotencyKey == nil {
 		return jobs.Job{}, fmt.Errorf("insert job: %w", err)
 	}
-	return created, nil
+
+	// The key is taken. This must be a separate statement: under READ
+	// COMMITTED each statement gets a fresh snapshot, so it sees a row that
+	// a concurrent request committed while our INSERT waited on the unique
+	// index. (A CTE in the INSERT statement would not: its snapshot predates
+	// the other commit, and would find nothing.)
+	//
+	// The payload is compared as jsonb, so {"a":1,"b":2} and
+	// { "b": 2, "a": 1 } count as the same request.
+	row = s.pool.QueryRow(ctx, `
+		SELECT `+jobColumns+`,
+		       (type = $2 AND payload = $3::jsonb AND priority = $4 AND max_attempts = $5) AS same
+		FROM jobs WHERE idempotency_key = $1`,
+		*j.IdempotencyKey, j.Type, j.Payload, j.Priority, j.MaxAttempts)
+	var same bool
+	existing, err := scanJob(row, &same)
+	if err != nil {
+		// ErrNoRows here would need the job to be deleted between the two
+		// statements; nothing deletes jobs yet, so report it as an error.
+		return jobs.Job{}, fmt.Errorf("look up idempotency key: %w", err)
+	}
+	if !same {
+		return jobs.Job{}, fmt.Errorf("job %s: %w", existing.ID, jobs.ErrIdempotencyConflict)
+	}
+	return existing, nil
 }
 
 // Get returns the job with the given id, or jobs.ErrNotFound.
@@ -99,10 +135,12 @@ func (s *JobStore) List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, err
 	return list, nil
 }
 
-func scanJob(row pgx.Row) (jobs.Job, error) {
+// scanJob scans jobColumns, followed by any extra columns into extra.
+func scanJob(row pgx.Row, extra ...any) (jobs.Job, error) {
 	var j jobs.Job
-	err := row.Scan(&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.CreatedAt, &j.UpdatedAt,
+	dest := append([]any{&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.CreatedAt, &j.UpdatedAt,
 		&j.WorkerID, &j.StartedAt, &j.FinishedAt, &j.LastError, &j.Attempt, &j.LeaseExpiresAt,
-		&j.MaxAttempts, &j.FailureCount, &j.RunAfter)
+		&j.MaxAttempts, &j.FailureCount, &j.RunAfter, &j.IdempotencyKey}, extra...)
+	err := row.Scan(dest...)
 	return j, err
 }

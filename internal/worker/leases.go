@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,16 +41,32 @@ type flight struct {
 	// fence fires when the lease has certainly expired by now, as measured
 	// from the last moment we know the database extended it.
 	fence *time.Timer
+
+	// recording is set once the handler has returned and its outcome is
+	// being written. The lease is still renewed while that write is retried,
+	// even though ctx is done by then.
+	recording atomic.Bool
+	// lost is closed when the lease is lost, whatever state ctx is in
+	// (a ctx cancelled by shutdown cannot carry a second cause).
+	lost     chan struct{}
+	lostOnce sync.Once
 }
 
-func (p *Pool) track(h jobs.LeaseHold, ctx context.Context, cancel context.CancelCauseFunc, leaseBase time.Time) {
-	f := &flight{hold: h, ctx: ctx, cancel: cancel}
+// lose marks the hold as lost and cancels the handler with cause.
+func (f *flight) lose(cause error) {
+	f.lostOnce.Do(func() { close(f.lost) })
+	f.cancel(cause)
+}
+
+func (p *Pool) track(h jobs.LeaseHold, ctx context.Context, cancel context.CancelCauseFunc, leaseBase time.Time) *flight {
+	f := &flight{hold: h, ctx: ctx, cancel: cancel, lost: make(chan struct{})}
 	f.fence = time.AfterFunc(p.cfg.LeaseDuration-time.Since(leaseBase), func() {
-		cancel(fmt.Errorf("%w: not renewed within %s (self-fenced)", ErrLeaseLost, p.cfg.LeaseDuration))
+		f.lose(fmt.Errorf("%w: not renewed within %s (self-fenced)", ErrLeaseLost, p.cfg.LeaseDuration))
 	})
 	p.mu.Lock()
 	p.flights[h.JobID] = f
 	p.mu.Unlock()
+	return f
 }
 
 func (p *Pool) untrack(id uuid.UUID) {
@@ -84,7 +102,7 @@ func (p *Pool) heartbeat() {
 	p.mu.Lock()
 	holds := make([]jobs.LeaseHold, 0, len(p.flights))
 	for _, f := range p.flights {
-		if f.ctx.Err() == nil {
+		if f.ctx.Err() == nil || f.recording.Load() {
 			holds = append(holds, f.hold)
 		}
 	}
@@ -117,7 +135,7 @@ func (p *Pool) heartbeat() {
 				continue
 			}
 			p.log.Warn("lease lost: job was recovered by another worker", "job_id", h.JobID, "attempt", h.Attempt)
-			f.cancel(fmt.Errorf("%w: renewal rejected, job no longer held under attempt %d", ErrLeaseLost, h.Attempt))
+			f.lose(fmt.Errorf("%w: renewal rejected, job no longer held under attempt %d", ErrLeaseLost, h.Attempt))
 		}
 		p.mu.Unlock()
 	}

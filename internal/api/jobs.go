@@ -52,10 +52,20 @@ type submitJobRequest struct {
 	MaxAttempts *int `json:"max_attempts"`
 }
 
+// idempotencyKeyHeader is the request header carrying a client-chosen key
+// that makes POST /jobs safe to retry (the convention of Stripe and of the
+// IETF httpapi "Idempotency-Key" draft).
+const idempotencyKeyHeader = "Idempotency-Key"
+
 // submit handles POST /jobs.
 //
 // It answers 202 Accepted (not 200/201): the job has been durably recorded
 // but not executed. The Location header tells the client where to poll.
+//
+// With an Idempotency-Key header, repeating the request (same key, same
+// body) answers 202 again with the job the first request created, its
+// current state, and "Idempotent-Replayed: true"; no second job is created.
+// Reusing a key for a different body is rejected with 422.
 func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	dec := json.NewDecoder(r.Body)
@@ -86,13 +96,37 @@ func (h *jobHandlers) submit(w http.ResponseWriter, r *http.Request) {
 		h.domainError(w, err)
 		return
 	}
+	if keys := r.Header.Values(idempotencyKeyHeader); len(keys) > 0 {
+		if len(keys) > 1 {
+			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", "send at most one Idempotency-Key header")
+			return
+		}
+		if err := job.SetIdempotencyKey(keys[0]); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
+			return
+		}
+	}
 
 	created, err := h.store.Create(r.Context(), job)
+	if errors.Is(err, jobs.ErrIdempotencyConflict) {
+		// 422, per the IETF draft: the key is fine, but it already
+		// stands for a different request.
+		writeError(w, http.StatusUnprocessableEntity, "idempotency_key_reused",
+			"this Idempotency-Key was already used with a different request body")
+		return
+	}
 	if err != nil {
 		h.internalError(w, "create job", err)
 		return
 	}
-	h.log.Info("job accepted", "job_id", created.ID, "type", created.Type)
+	// The store returns the existing job, whose ID is not the one we just
+	// generated, when the key had already been used for this request.
+	if created.ID != job.ID {
+		w.Header().Set("Idempotent-Replayed", "true")
+		h.log.Info("duplicate submission, returning existing job", "job_id", created.ID, "type", created.Type)
+	} else {
+		h.log.Info("job accepted", "job_id", created.ID, "type", created.Type)
+	}
 
 	w.Header().Set("Location", "/jobs/"+created.ID.String())
 	writeJSON(w, http.StatusAccepted, created)

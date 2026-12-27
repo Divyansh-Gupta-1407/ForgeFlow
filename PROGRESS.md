@@ -10,7 +10,8 @@
 | 4. Job Scheduling Engine | ✅ Complete (2026-12-27) |
 | 5. Worker Management & Lease System | ✅ Complete (2026-12-27) |
 | 6. Retry Mechanism & Dead Letter Queue | ✅ Complete (2026-12-27) |
-| 7. Idempotency & Execution Reliability | Not started; waiting for explicit go-ahead |
+| 7. Idempotency & Execution Reliability | ✅ Complete (2026-12-27) |
+| 8. Redis Integration & Distributed Coordination | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -21,8 +22,73 @@ FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forge
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL`, the PostgreSQL integration tests are skipped.
-Test count at end of Phase 6: 56 unit + 36 PostgreSQL integration (92 total), plus `BenchmarkClaimDecision`:
+Test count at end of Phase 7: 70 unit + 41 PostgreSQL integration (111 total), plus `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 7: Idempotency & Execution Reliability ✅
+
+### Why duplicates happen, and what each layer does about them
+| Where a duplicate comes from | Defence | Guarantee |
+|---|---|---|
+| Client retries `POST /jobs` after a timeout (response lost) | `Idempotency-Key` header + unique partial index | One job per key; retries get the original back |
+| Worker's write succeeded but its reply was lost, and it retries | Idempotent `Complete`/`Fail`/`Release` | Repeating a landed transition reports success, same outcome |
+| Outcome write hits a DB blip after the job finished | Retry with backoff (100 ms → 2 s, up to one lease length), lease kept renewed | The finished job is not re-run |
+| Job retried / recovered / zombie re-runs the handler | `worker.Step` checkpoints in `job_steps` | Completed steps are not executed again |
+| Crash between a side effect and its checkpoint | `worker.IdempotencyKey(job, step)` passed to the receiver | Receiver deduplicates: effectively once |
+
+Exactly-once *execution* is impossible here (the side effect and the record live in different systems and cannot commit together). What the layers give is **at-least-once execution with effectively-once effects**.
+
+### Design evidence
+| Experiment | Result |
+|---|---|
+| "Insert or return existing" as one CTE statement, 20×20 concurrent duplicate requests | **48 of 400 got no job back**: the CTE's snapshot predates the other request's commit |
+| Two statements (INSERT … ON CONFLICT DO NOTHING, then SELECT), 50 concurrent, ×5 | every request got the one job; 1 row |
+| Mutation: idempotent re-check removed from `finish` | `TestTransitionsAreIdempotent` fails (2nd Complete → ErrNotOwner) |
+| Mutation: `Step` ignores the record | `TestStepRunsOnceAcrossTries` fails: charged 3 times over 3 tries |
+| Mutation: no lease renewal while recording | `TestOutcomeWriteIsRetried` fails: 0 renewals during 700 ms of retries |
+
+### Evidence (real processes; supervised workers restart after a crash; lease 3s)
+| Scenario | Result (identical in 2 runs) |
+|---|---|
+| S1 `charge`, receipt fails twice | succeeded on try 3; `charge` step recorded by attempt 1, `receipt` by attempt 3; **1 charge** |
+| S2 `charge`, worker crashes after charging, before the checkpoint | worker exited 3, job recovered; charge ran again but provider deduplicated by key: **1 charge** |
+| S3 same crash, random key instead of `IdempotencyKey` | **2 charges** (600 for a 300 job): the duplicate the key prevents |
+| S4 10 concurrent identical `POST /jobs` with one key | 10× 202, 9× `Idempotent-Replayed: true`, 1 job; same key + other body → 422 |
+| S5 Postgres restarted as a job finishes | in 2 of 5 runs the restart hit the write: 2 failed tries, recorded on try 3, attempt stayed 1 (not re-run); in 3 runs the DB was back first |
+| Bug found by S1–S3 | two workers starting together raced on the demo `CREATE TABLE IF NOT EXISTS`; fixed with an advisory lock (18 simultaneous starts, 0 failures) |
+
+### Acceptance criteria
+- [x] Migration 0006: `idempotency_key` (unique partial index), `job_steps` (PK job_id+name, FK cascade)
+- [x] `POST /jobs` honours `Idempotency-Key`: replay → 202 + original job + `Idempotent-Replayed`; different body → 422; bad key → 400
+- [x] Payloads compared as jsonb (whitespace/key order don't matter)
+- [x] Concurrent duplicate submissions create exactly one job, and all get it back
+- [x] `Complete`, `Fail`, `Release` idempotent per attempt; fencing still rejects stale attempts
+- [x] Outcome writes retried on transient errors, bounded, with leases renewed meanwhile; fencing rejections not retried
+- [x] `worker.Step` (generic, JSON results, first writer wins, recorded even after cancellation) and `worker.IdempotencyKey`
+- [x] Steps survive a DLQ replay
+- [x] `go vet` and `go test -race` pass (111 tests)
+
+### Design decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Key scope and lifetime | global, kept as long as the job row | No tenants yet; retention arrives with job cleanup (Phase 12) |
+| Replay response | 202 + the job's *current* state, `Idempotent-Replayed: true` | Client code needn't special-case it; the header tells those who care |
+| Detecting a replay | returned ID ≠ generated ID | IDs are generated in Go, so no extra flag is needed through the store interface |
+| Lookup after conflict | separate statement | Fresh READ COMMITTED snapshot sees the concurrent commit (see experiment) |
+| Step records | first writer wins, **not fenced** | Fencing guards decisions about job state; a step record states a fact (the effect happened). Refusing it from a lapsed worker would only cause a repeat |
+| Step record on cancellation | written with a detached context | Same reason: the effect already happened |
+| Step results | JSON round trip, also on first run | Every try sees exactly what later tries will see |
+| Outcome-write retry bound | one lease length, stop on lease loss | Long enough for a failover; past that, recovery owns the job anyway |
+| Idempotency identity | `attempt` (not `worker_id`) | Same rule as fencing: the attempt is the owner's identity |
+
+### Known limitations
+- **A crash between a side effect and its checkpoint re-runs the effect.** Only a receiver that honours the idempotency key makes that harmless; effects on systems without such keys stay at-least-once.
+- An idempotency key reused after a long time still returns the old job (keys never expire).
+- A repeated `Fail` after the job's lease was recovered for the same attempt reports recovery's outcome (failure counted once either way).
+- No transactional outbox: a handler cannot commit its own DB writes atomically with the job's completion (would give true exactly-once for DB-local effects).
+- Step names are the handler's contract: renaming a step makes in-flight jobs run it again.
 
 ---
 
@@ -83,7 +149,7 @@ Backoff after the n-th failure: `min(max, base·2^(n-1)) × uniform(0.5, 1)` (eq
 - Retry timing granularity = promote interval (1 s default): a retry can run up to 1 s late.
 - One backoff policy per deployment; no per-type policy, `Retry-After` support or circuit breaker.
 - Replay is one job at a time; no bulk replay by type or error.
-- **Retries make at-least-once concrete:** every retried try re-runs the handler's side effects (Phase 7).
+- ~~Retries re-run side effects~~ — addressed in Phase 7 (`worker.Step` + `worker.IdempotencyKey`).
 - Each worker runs the promoter: N workers make N cheap queries per second.
 - `last_error` holds only the most recent failure; there's no per-attempt history table.
 

@@ -60,6 +60,16 @@ func (f *fakeStore) Create(_ context.Context, j jobs.Job) (jobs.Job, error) {
 	if f.err != nil {
 		return jobs.Job{}, f.err
 	}
+	if j.IdempotencyKey != nil {
+		for _, e := range f.jobs {
+			if e.IdempotencyKey != nil && *e.IdempotencyKey == *j.IdempotencyKey {
+				if e.Type != j.Type || string(e.Payload) != string(j.Payload) {
+					return jobs.Job{}, jobs.ErrIdempotencyConflict
+				}
+				return e, nil
+			}
+		}
+	}
 	j.CreatedAt = time.Now().UTC()
 	j.UpdatedAt = j.CreatedAt
 	f.jobs[j.ID] = j
@@ -379,5 +389,85 @@ func TestListAcceptsRetryingStatus(t *testing.T) {
 	rec = do(NewHandler(fakePinger{}, newFakeStore(), quiet), "GET", "/jobs?status=done", "")
 	if !strings.Contains(rec.Body.String(), "retrying") {
 		t.Errorf("error should list valid statuses including retrying: %s", rec.Body)
+	}
+}
+
+func doWithKey(h http.Handler, key, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", key)
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// A client that retries a submission (its first attempt timed out) gets the
+// original job back, flagged as a replay, instead of a duplicate.
+func TestSubmitIdempotencyKey(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+	body := `{"type":"email.send","payload":{"to":"a@b.c"}}`
+
+	first := doWithKey(h, "order-42", body)
+	second := doWithKey(h, "order-42", body)
+	if first.Code != http.StatusAccepted || second.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, %d; want 202, 202", first.Code, second.Code)
+	}
+	var a, b jobs.Job
+	_ = json.Unmarshal(first.Body.Bytes(), &a)
+	_ = json.Unmarshal(second.Body.Bytes(), &b)
+	if a.ID != b.ID || len(store.jobs) != 1 {
+		t.Fatalf("got jobs %s and %s, %d stored; want one job", a.ID, b.ID, len(store.jobs))
+	}
+	if first.Header().Get("Idempotent-Replayed") != "" || second.Header().Get("Idempotent-Replayed") != "true" {
+		t.Errorf("Idempotent-Replayed = %q, %q; want only the second flagged",
+			first.Header().Get("Idempotent-Replayed"), second.Header().Get("Idempotent-Replayed"))
+	}
+	if b.IdempotencyKey == nil || *b.IdempotencyKey != "order-42" {
+		t.Errorf("idempotency_key = %v", b.IdempotencyKey)
+	}
+	if got := second.Header().Get("Location"); got != "/jobs/"+a.ID.String() {
+		t.Errorf("Location = %q", got)
+	}
+
+	// Different key: a different job.
+	if rec := doWithKey(h, "order-43", body); rec.Code != http.StatusAccepted || len(store.jobs) != 2 {
+		t.Fatalf("new key: status %d, %d jobs", rec.Code, len(store.jobs))
+	}
+}
+
+func TestSubmitIdempotencyKeyReusedForDifferentRequest(t *testing.T) {
+	store := newFakeStore()
+	h := NewHandler(fakePinger{}, store, quiet)
+	doWithKey(h, "k1", `{"type":"email.send","payload":{"to":"a@b.c"}}`)
+	rec := doWithKey(h, "k1", `{"type":"email.send","payload":{"to":"someone-else@b.c"}}`)
+	if rec.Code != http.StatusUnprocessableEntity || errorCode(t, rec) != "idempotency_key_reused" {
+		t.Fatalf("status %d code %q; want 422 idempotency_key_reused", rec.Code, errorCode(t, rec))
+	}
+	if len(store.jobs) != 1 {
+		t.Fatalf("%d jobs stored, want 1", len(store.jobs))
+	}
+}
+
+func TestSubmitRejectsBadIdempotencyKey(t *testing.T) {
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet)
+	body := `{"type":"noop"}`
+	for name, key := range map[string]string{
+		"too long": strings.Repeat("k", jobs.MaxIdempotencyKeyLen+1),
+		"space":    "order 42",
+		"unicode":  "заказ-42",
+	} {
+		rec := doWithKey(h, key, body)
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_idempotency_key" {
+			t.Errorf("%s: status %d code %q; want 400 invalid_idempotency_key", name, rec.Code, errorCode(t, rec))
+		}
+	}
+	// Two headers are ambiguous.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(body))
+	req.Header.Add("Idempotency-Key", "a")
+	req.Header.Add("Idempotency-Key", "b")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("two keys: status %d, want 400", rec.Code)
 	}
 }

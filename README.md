@@ -62,6 +62,11 @@ curl -s localhost:8080/readyz   # {"postgres":"ok","status":"ok"}
 # "max_attempts" is optional: tries before the dead-letter queue, 1-25, default 3.
 curl -si -X POST localhost:8080/jobs -d '{"type":"email.send","priority":7,"max_attempts":5,"payload":{"to":"a@b.c"}}'
 
+# Safe to retry: with an Idempotency-Key (1-255 visible ASCII chars), repeating
+# the same request returns the original job (Idempotent-Replayed: true) instead
+# of creating another; reusing the key for a different body -> 422.
+curl -si -X POST localhost:8080/jobs -H 'Idempotency-Key: order-42-receipt' -d '{"type":"email.send","payload":{"to":"a@b.c"}}'
+
 # Fetch one job
 curl -s localhost:8080/jobs/<id>
 
@@ -92,6 +97,7 @@ Demo job types registered by the worker:
 | `flaky` | `{"fail_times": 2}` | fails the first N tries, then succeeds |
 | `panic` | – | panics (recovered; counts as a transient failure) |
 | `crash` | – | kills the worker process (poison pill; ends in the DLQ) |
+| `charge` | `{"amount": 100}` (+ `fail_receipt`, `crash_after_charge`, `no_idempotency_key`) | charges a fake payment provider, then sends a receipt, as two `worker.Step`s |
 
 ### Leases and crash recovery
 
@@ -109,6 +115,24 @@ with random jitter (waiting jobs have status `retrying`), until the job's
 `max_attempts` is used up; then it is `failed`, which is the dead-letter
 queue. A crashed worker's lost lease counts as a failed try. Handlers return
 `worker.Permanent(err)` for errors not worth retrying.
+
+### Side effects: `worker.Step` and `worker.IdempotencyKey`
+
+Execution is at-least-once: a retried or recovered job runs its handler again
+from the top. Wrap each side effect in a step, and pass the step's key to the
+external system:
+
+```go
+chargeID, err := worker.Step(ctx, "charge", func(ctx context.Context) (string, error) {
+    return payments.Charge(ctx, amount, worker.IdempotencyKey(job, "charge"))
+})
+```
+
+A completed step is recorded in `job_steps`; later tries of the job (including
+a replay from the DLQ) get the recorded result without running it again. If
+the worker dies between the side effect and the record, the next try does run
+it again, and the idempotency key (the same on every try) is what lets the
+receiver recognise the repeat.
 
 ### Scheduling policies
 

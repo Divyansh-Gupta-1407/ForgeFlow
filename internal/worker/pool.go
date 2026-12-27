@@ -58,6 +58,8 @@ func IsPermanent(err error) bool {
 
 // Store is the persistence the pool needs. *storage.JobStore implements it.
 type Store interface {
+	StepStore
+
 	Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error)
 	Complete(ctx context.Context, h jobs.LeaseHold, workerID string) error
 	Fail(ctx context.Context, h jobs.LeaseHold, workerID string, f jobs.Failure, b jobs.Backoff) (jobs.FailOutcome, error)
@@ -294,30 +296,29 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 	//   jobCtx deadline          -> job timeout           (fail)
 	leaseCtx, loseLease := context.WithCancelCause(execCtx)
 	jobCtx, cancelTimeout := context.WithTimeout(leaseCtx, p.cfg.JobTimeout)
-	p.track(hold, jobCtx, loseLease, leaseBase)
+	f := p.track(hold, jobCtx, loseLease, leaseBase)
+	// Stop renewing only once the outcome is recorded (or given up on).
+	defer loseLease(nil)
+	defer p.untrack(hold.JobID)
 
-	err := runHandler(jobCtx, p.handlers[job.Type], job, log)
+	err := runHandler(withExecution(jobCtx, p.store, job), p.handlers[job.Type], job, log)
 
-	// Stop renewing before recording the outcome: after this point the
-	// lease only needs to survive one quick UPDATE.
-	p.untrack(hold.JobID)
+	f.recording.Store(true)
 	timedOut := errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 	leaseCause := context.Cause(leaseCtx)
 	cancelTimeout()
-	loseLease(nil)
 	elapsed := time.Since(start)
 
 	// Record the outcome even if execCtx was just cancelled: the result
 	// must reach the database.
-	sctx, scancel := context.WithTimeout(context.WithoutCancel(execCtx), storeTimeout)
-	defer scancel()
-
 	var storeErr error
 	switch {
 	case err == nil:
 		// Even if our lease lapsed meanwhile, try: the fenced UPDATE
 		// succeeds if nobody took the job over, and is rejected if they did.
-		storeErr = p.store.Complete(sctx, hold, p.cfg.WorkerID)
+		storeErr = p.record(f, log, "complete", func(ctx context.Context) error {
+			return p.store.Complete(ctx, hold, p.cfg.WorkerID)
+		})
 		if storeErr == nil {
 			log.Info("job succeeded", "duration", elapsed.String())
 		}
@@ -328,17 +329,22 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		return
 	case execCtx.Err() != nil:
 		// Cancelled by shutdown, not by its own failure: give it back.
-		storeErr = p.store.Release(sctx, hold, p.cfg.WorkerID)
+		storeErr = p.record(f, log, "release", func(ctx context.Context) error {
+			return p.store.Release(ctx, hold, p.cfg.WorkerID)
+		})
 		log.Warn("job interrupted by shutdown, released to queue", "duration", elapsed.String())
 	default:
-		f := jobs.Failure{Reason: err.Error(), Permanent: IsPermanent(err)}
+		fl := jobs.Failure{Reason: err.Error(), Permanent: IsPermanent(err)}
 		if timedOut {
-			f.Reason = fmt.Sprintf("timed out after %s: %v", p.cfg.JobTimeout, err)
+			fl.Reason = fmt.Sprintf("timed out after %s: %v", p.cfg.JobTimeout, err)
 		}
 		var out jobs.FailOutcome
-		out, storeErr = p.store.Fail(sctx, hold, p.cfg.WorkerID, f, p.cfg.Backoff)
+		storeErr = p.record(f, log, "fail", func(ctx context.Context) (err error) {
+			out, err = p.store.Fail(ctx, hold, p.cfg.WorkerID, fl, p.cfg.Backoff)
+			return err
+		})
 		if storeErr == nil {
-			logFailure(log, out, f, elapsed)
+			logFailure(log, out, fl, elapsed)
 		}
 	}
 
@@ -350,6 +356,45 @@ func (p *Pool) execute(execCtx context.Context, log *slog.Logger, job jobs.Job, 
 		// The job ran but we could not record it; it stays 'running' until
 		// its lease expires and recovery requeues it (at-least-once).
 		log.Error("failed to record job outcome", "err", storeErr)
+	}
+}
+
+// Outcome-write retry delays. A database failover or a connection reset
+// typically heals within seconds; giving up on the first error would turn
+// every such blip into a re-execution of a job that already finished.
+const (
+	recordRetryDelay    = 100 * time.Millisecond
+	maxRecordRetryDelay = 2 * time.Second
+)
+
+// record writes a job's outcome, retrying transient errors with backoff. It
+// stops when the write succeeds, when fencing rejects it (ErrNotOwner: the
+// job is someone else's, retrying cannot help), when the lease is lost, or
+// after LeaseDuration. Retrying is safe because the store's transitions are
+// idempotent: a write whose reply was lost succeeds again on retry.
+func (p *Pool) record(f *flight, log *slog.Logger, op string, write func(context.Context) error) error {
+	giveUp := time.Now().Add(p.cfg.LeaseDuration)
+	delay := recordRetryDelay
+	for try := 1; ; try++ {
+		ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
+		err := write(ctx)
+		cancel()
+		if err == nil || errors.Is(err, jobs.ErrNotOwner) {
+			if err == nil && try > 1 {
+				log.Info("job outcome recorded after retrying", "op", op, "tries", try)
+			}
+			return err
+		}
+		if time.Now().Add(delay).After(giveUp) {
+			return fmt.Errorf("%s: giving up after %d tries: %w", op, try, err)
+		}
+		log.Warn("could not record job outcome, retrying", "op", op, "try", try, "retry_in", delay.String(), "err", err)
+		select {
+		case <-time.After(delay):
+		case <-f.lost:
+			return fmt.Errorf("%s: lease lost after %d tries: %w", op, try, err)
+		}
+		delay = min(2*delay, maxRecordRetryDelay)
 	}
 }
 

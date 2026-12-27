@@ -10,6 +10,14 @@ package main
 //	flaky {"fail_times": 2}               fails the first N tries, then succeeds
 //	panic                                 panics, to show panic recovery
 //	crash                                 kills the whole worker process (poison pill)
+//	charge {"amount": 100, ...}           two steps (charge a fake payment provider, send a
+//	                                      receipt) showing Step and IdempotencyKey; options:
+//	                                        "fail_receipt": N        receipt fails the first N tries
+//	                                        "crash_after_charge": true  worker dies right after
+//	                                                                 charging, before the step is
+//	                                                                 recorded (first try only)
+//	                                        "no_idempotency_key": true  charge with a random key,
+//	                                                                 to show the duplicate it causes
 
 import (
 	"context"
@@ -19,11 +27,13 @@ import (
 	"os"
 	"time"
 
+	"github.com/google/uuid"
+
 	"forgeflow/internal/jobs"
 	"forgeflow/internal/worker"
 )
 
-func registerDemoHandlers(p *worker.Pool) {
+func registerDemoHandlers(p *worker.Pool, provider *fakePaymentProvider) {
 	p.Register("noop", func(context.Context, jobs.Job) error { return nil })
 
 	p.Register("sleep", func(ctx context.Context, j jobs.Job) error {
@@ -80,6 +90,45 @@ func registerDemoHandlers(p *worker.Pool) {
 		// Only the lease expiring tells the system anything happened.
 		os.Exit(3)
 		return nil
+	})
+
+	p.Register("charge", func(ctx context.Context, j jobs.Job) error {
+		var in struct {
+			Amount           int  `json:"amount"`
+			FailReceipt      int  `json:"fail_receipt"`
+			CrashAfterCharge bool `json:"crash_after_charge"`
+			NoKey            bool `json:"no_idempotency_key"`
+		}
+		if err := json.Unmarshal(j.Payload, &in); err != nil || in.Amount <= 0 {
+			return worker.Permanent(errors.New(`invalid payload: want {"amount": <positive int>}`))
+		}
+
+		// Step 1: the side effect that must not happen twice.
+		chargeID, err := worker.Step(ctx, "charge", func(ctx context.Context) (string, error) {
+			key := worker.IdempotencyKey(j, "charge") // same on every try of this job
+			if in.NoKey {
+				key = uuid.NewString() // what a handler without idempotency effectively does
+			}
+			id, err := provider.Charge(ctx, key, j.ID, in.Amount)
+			if err == nil && in.CrashAfterCharge && j.FailureCount == 0 {
+				// The provider has charged; the step is not recorded yet.
+				// This is the window Step alone cannot close.
+				os.Exit(3)
+			}
+			return id, err
+		})
+		if err != nil {
+			return err
+		}
+
+		// Step 2: can fail independently; retries must not re-run step 1.
+		_, err = worker.Step(ctx, "receipt", func(context.Context) (bool, error) {
+			if j.FailureCount < in.FailReceipt {
+				return false, fmt.Errorf("smtp unavailable (receipt for %s)", chargeID)
+			}
+			return true, nil
+		})
+		return err
 	})
 
 	p.Register("panic", func(context.Context, jobs.Job) error {

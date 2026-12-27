@@ -72,6 +72,11 @@ type Job struct {
 	MaxAttempts  int        `json:"max_attempts"`
 	FailureCount int        `json:"failure_count"`
 	RunAfter     *time.Time `json:"run_after,omitempty"` // set while retrying
+
+	// IdempotencyKey (Phase 7) is the client's Idempotency-Key header, if
+	// any: a resubmission with the same key returns this job instead of
+	// creating another.
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
 }
 
 // MaxPayloadBytes caps a job's payload. Jobs should carry references (an
@@ -110,6 +115,16 @@ var ErrNotOwner = errors.New("job is not running under this worker")
 // ErrNotRetryable is returned when replaying a job that is not in the
 // dead-letter queue (only failed jobs can be replayed).
 var ErrNotRetryable = errors.New("only failed jobs can be retried")
+
+// ErrIdempotencyConflict is returned when an Idempotency-Key is reused for a
+// different request. Returning the existing job would silently drop the new
+// submission; creating a new one would defeat the key. Both are wrong, so
+// the client is told.
+var ErrIdempotencyConflict = errors.New("idempotency key already used for a different request")
+
+// MaxIdempotencyKeyLen bounds Idempotency-Key. A UUID is 36 chars; 255
+// leaves room for structured keys ("order-123:charge").
+const MaxIdempotencyKeyLen = 255
 
 // ValidationError describes why a submission was rejected. It names the
 // offending field so API clients can show precise feedback.
@@ -160,6 +175,22 @@ func (j *Job) SetMaxAttempts(n int) error {
 		return &ValidationError{"max_attempts", fmt.Sprintf("must be between %d and %d", MinMaxAttempts, MaxMaxAttempts)}
 	}
 	j.MaxAttempts = n
+	return nil
+}
+
+// SetIdempotencyKey attaches a client-chosen deduplication key. Keys are
+// opaque, compared byte for byte; only visible ASCII is allowed so keys
+// survive logs, headers and copy-paste unchanged.
+func (j *Job) SetIdempotencyKey(key string) error {
+	if key == "" || len(key) > MaxIdempotencyKeyLen {
+		return &ValidationError{"idempotency_key", fmt.Sprintf("must be 1-%d characters", MaxIdempotencyKeyLen)}
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x21 || key[i] > 0x7e {
+			return &ValidationError{"idempotency_key", "must contain only visible ASCII characters (no spaces)"}
+		}
+	}
+	j.IdempotencyKey = &key
 	return nil
 }
 

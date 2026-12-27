@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,12 @@ type fakeStore struct {
 	permanent map[uuid.UUID]bool
 	released  []uuid.UUID
 
+	completeErrs  int // fail this many Complete calls first (transient)
+	completeCalls int
+
+	steps     map[string]json.RawMessage // "jobID/name" -> result
+	stepSaves int
+
 	renewErr  error // when set, RenewLeases fails
 	rejectAll bool  // when set, RenewLeases renews nothing
 	renewals  map[uuid.UUID][]time.Time
@@ -45,7 +52,7 @@ type fakeStore struct {
 
 func newFakeStore(js ...jobs.Job) *fakeStore {
 	return &fakeStore{queue: js, failed: map[uuid.UUID]string{}, permanent: map[uuid.UUID]bool{},
-		renewals: map[uuid.UUID][]time.Time{}}
+		renewals: map[uuid.UUID][]time.Time{}, steps: map[string]json.RawMessage{}}
 }
 
 func (f *fakeStore) Claim(_ context.Context, req scheduler.ClaimRequest) (jobs.Job, bool, error) {
@@ -69,8 +76,33 @@ func (f *fakeStore) Claim(_ context.Context, req scheduler.ClaimRequest) (jobs.J
 func (f *fakeStore) Complete(_ context.Context, h jobs.LeaseHold, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.completeCalls++
+	if f.completeErrs > 0 {
+		f.completeErrs--
+		return errors.New("conn reset by peer")
+	}
 	f.completed = append(f.completed, h.JobID)
 	return nil
+}
+
+func (f *fakeStore) LoadStep(_ context.Context, id uuid.UUID, name string) (json.RawMessage, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.steps[id.String()+"/"+name]
+	return r, ok, nil
+}
+
+// SaveStep mimics first-writer-wins.
+func (f *fakeStore) SaveStep(_ context.Context, id uuid.UUID, _ int, name string, result json.RawMessage) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stepSaves++
+	k := id.String() + "/" + name
+	if r, ok := f.steps[k]; ok {
+		return r, nil
+	}
+	f.steps[k] = result
+	return result, nil
 }
 
 func (f *fakeStore) Fail(_ context.Context, h jobs.LeaseHold, _ string, fl jobs.Failure, _ jobs.Backoff) (jobs.FailOutcome, error) {

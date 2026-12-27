@@ -18,6 +18,11 @@ name: forgeflow
 services:
   postgres:
     image: postgres:17-alpine
+    # pg_stat_statements: per-query call counts and time, for finding what
+    # the database spends its time on (Phase 11). Ships with PostgreSQL; it
+    # must be loaded at startup. Query it after CREATE EXTENSION:
+    #   SELECT calls, total_exec_time, query FROM pg_stat_statements ORDER BY 2 DESC;
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=all"]
     environment:
       POSTGRES_USER: forgeflow
       POSTGRES_PASSWORD: forgeflow # development only; never reuse elsewhere

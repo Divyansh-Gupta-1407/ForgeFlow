@@ -1,0 +1,21 @@
+-- 0008: a dedicated index for FIFO claiming (Phase 11).
+--
+-- The FIFO claim (WHERE status = 'pending' ... ORDER BY id LIMIT 1) was
+-- meant to walk jobs_status_id_idx. With a backlog, PostgreSQL instead
+-- walks the primary key in id order and filters on status: its statistics
+-- say a large share of rows is pending, so it expects a match within a few
+-- rows. But FIFO consumes the oldest ids first, so every finished job sits
+-- exactly where that walk begins. Measured (400k jobs, 16 clients): after
+-- 160k jobs had finished, each claim stepped over 61,878 rows (30 ms), and
+-- throughput fell run by run from 849 to 77 jobs/s. Rewriting the ORDER BY
+-- to match (status, id) did not help (68-84 jobs/s).
+--
+-- A partial index holding only pending jobs, in id order, is the exact
+-- access path: no finished job is ever in it, so the planner has no cheaper
+-- alternative and the walk starts at the oldest pending job. Same design as
+-- jobs_pending_priority_idx (0003). With it: 1,807-2,027 jobs/s, stable.
+--
+-- Cost: one more index entry written per job, when it is inserted or
+-- returns to pending. (Plain CREATE INDEX blocks writes while it builds;
+-- see 0003 on CONCURRENTLY.)
+CREATE INDEX jobs_pending_fifo_idx ON jobs (id) WHERE status = 'pending';

@@ -89,7 +89,9 @@ func (s *JobStore) Claim(ctx context.Context, req scheduler.ClaimRequest) (jobs.
 func pickQuery(p scheduler.Policy) (string, []any, error) {
 	switch p.Kind {
 	case scheduler.FIFO:
-		// Walks jobs_status_id_idx (status, id) from the oldest id.
+		// Walks jobs_pending_fifo_idx (pending jobs only, by id) from the
+		// oldest. Not jobs_status_id_idx or the primary key: see migration
+		// 0008 for how the planner's choice of those collapsed throughput.
 		return `SELECT id, updated_at FROM jobs
 			WHERE status = 'pending' AND type = ANY($2)
 			ORDER BY id
@@ -146,9 +148,31 @@ func pickQuery(p scheduler.Policy) (string, []any, error) {
 // Complete does not release children again: the fenced UPDATE matches no
 // row the second time, so the workflow part does not run.
 func (s *JobStore) Complete(ctx context.Context, h jobs.LeaseHold, workerID string) ([]string, error) {
+	// Fast path: a job outside any workflow needs only the fenced UPDATE,
+	// which is atomic on its own. One round trip instead of three (BEGIN,
+	// UPDATE, COMMIT). Measured (Phase 11, alternating runs, noop jobs): one
+	// slot 404 -> 744 jobs/s, 16 slots 1,246 -> 1,389 jobs/s.
+	//
+	// It matches no row for a workflow job (workflow_id never changes after
+	// insert), and none for a job this attempt no longer owns; both go to
+	// the transaction below, which handles them exactly as before. A
+	// workflow job pays one extra primary-key lookup for this.
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),
+		       lease_expires_at = NULL
+		WHERE id = $1 AND attempt = $2 AND worker_id = $3 AND status = 'running'
+		  AND workflow_id IS NULL`,
+		h.JobID, h.Attempt, workerID)
+	if err != nil {
+		return nil, fmt.Errorf("complete job: %w", err)
+	}
+	if tag.RowsAffected() == 1 {
+		return nil, nil
+	}
+
 	var released []string
 	done := false
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var workflowID *uuid.UUID
 		err := tx.QueryRow(ctx, `
 			UPDATE jobs SET status = 'succeeded', finished_at = now(), updated_at = now(),

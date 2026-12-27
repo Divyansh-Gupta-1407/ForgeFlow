@@ -17,6 +17,7 @@ Distributed workflow & job execution engine.
 cmd/api/          HTTP API server binary
 cmd/worker/       Worker process binary
 cmd/migrate/      Applies database migrations
+cmd/loadgen/      Load generator: end-to-end throughput and latency
 internal/jobs/    Job and workflow domain model, validation, DAG checks
 internal/worker/  Execution engine: worker pool, claim/execute/record loop
 internal/config/  Environment-based configuration
@@ -27,6 +28,7 @@ internal/recovery/ Sweeper that requeues jobs with expired leases
 internal/coord/   Redis coordination: wake-ups, leader election, rate limits
 internal/metrics/ Prometheus metrics: HTTP, worker events, queue state from PostgreSQL
 migrations/       SQL schema migrations (from Phase 2)
+systemtest/       Whole-system test: real binaries, killed and frozen workers
 docker/           docker-compose, Prometheus config and alert rules, Grafana dashboard
 config/           Example configuration files
 ```
@@ -267,4 +269,43 @@ go test ./...      # unit tests only
 FORGEFLOW_TEST_DATABASE_URL='postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable' \
 FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
+
+# skip the ~80 s system test
+go test -short ./...
+```
+
+The system test ([systemtest/](systemtest/)) builds the `api` and `worker`
+binaries, runs them against a throwaway database, and SIGKILLs or freezes
+(SIGSTOP longer than the lease) workers while about 400 jobs and 20
+workflows drain. It then checks, in SQL: every job finished; only the jobs
+meant to fail were dead-lettered; each `charge` job charged the fake provider
+exactly once (including jobs that kill their worker between charging and
+recording it); no workflow job started before its parents finished; 20
+idempotent requests sent 3 times each made 20 jobs.
+
+## Benchmarking
+
+`cmd/loadgen` submits jobs through the API and reads their timings back from
+PostgreSQL (database clock), tagged per run:
+
+```bash
+go run ./cmd/api & go run ./cmd/worker &
+go run ./cmd/loadgen -jobs 10000 -concurrency 32            # noop jobs, as fast as possible
+go run ./cmd/loadgen -jobs 5000 -rate 300 -priorities       # fixed rate, priorities 0-9
+go run ./cmd/loadgen -jobs 2000 -type sleep -payload '{"duration_ms": 50}'
+```
+
+It reports submission rate, throughput (first created to last finished),
+processing rate (first started to last finished; start the workers after
+submitting to measure their capacity), and p50/p95/p99/max of queue wait,
+execution and end-to-end time. Results from this project's machine are in
+[PROGRESS.md](PROGRESS.md) (Phase 11).
+
+To see where PostgreSQL spends its time, `pg_stat_statements` is loaded in the
+compose database:
+
+```bash
+docker compose -f docker/docker-compose.yml exec postgres psql -U forgeflow -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+docker compose -f docker/docker-compose.yml exec postgres psql -U forgeflow -c \
+  "SELECT calls, round(mean_exec_time::numeric, 3) AS mean_ms, left(query, 80) FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10"
 ```

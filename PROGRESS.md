@@ -14,7 +14,8 @@
 | 8. Redis Integration & Distributed Coordination | ✅ Complete (2026-12-27) |
 | 9. DAG-Based Workflow Orchestration | ✅ Complete (2026-12-27) |
 | 10. Monitoring & Observability | ✅ Complete (2026-12-27) |
-| 11. Testing, Benchmarking & Optimization | Not started; waiting for explicit go-ahead |
+| 11. Testing, Benchmarking & Optimization | ✅ Complete (2026-12-27) |
+| 12. Containerization, Deployment & Documentation | Not started; waiting for explicit go-ahead |
 
 ## How to run the tests
 
@@ -26,8 +27,76 @@ FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL` / `FORGEFLOW_TEST_REDIS_URL`, the PostgreSQL / Redis integration tests are skipped.
-Test count at end of Phase 10: 165 top-level tests (all pass with `-race`), plus 5 promtool alert-rule test groups (`docker/prometheus/rules_test.yml`, see README) and `BenchmarkClaimDecision`:
+Test count at end of Phase 11: 167 top-level tests (all pass with `-race`; `-short` skips the ~80 s system test), plus 5 promtool alert-rule test groups (`docker/prometheus/rules_test.yml`, see README) and `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 11: Testing, Benchmarking & Optimization ✅
+
+Machine: VMware VM, 2 vCPUs, 3.3 GB RAM shared with a desktop session (Firefox, VS Code); PostgreSQL, Redis, API, workers and the load generator all on it. Swap was ~3 GB in use during the runs, which made wall-clock throughput swing by up to 10× between identical runs. Decisions below rest on interleaved A/B runs, page counts and `pgbench`, not on single wall-clock numbers.
+
+### Testing
+| Added | What it proves |
+|---|---|
+| `systemtest/` (`TestSystemUnderChaos`) | Real `api` + 4 supervised `worker` binaries, Redis, throwaway DB; for 15 s workers are SIGKILLed or frozen (SIGSTOP 3 s > 2 s lease) at random. Afterwards, in SQL: 410 jobs succeeded, only the 10 permanent failures dead-lettered, 70 charge jobs = 70 provider charges (10 of them kill their worker between charging and recording the step), recorded step = provider charge, 20/20 workflows succeeded with no child started before a parent finished, 60 idempotent requests → 20 jobs. Fails if no job was actually recovered (so it can't pass vacuously). Typical run: 4–11 kills, 2–4 freezes, 11–50 recovered leases, 0–7 zombie results fenced |
+| `TestClaimCostIgnoresFinishedJobs` | Each policy's claim reads a bounded number of pages with 20k finished jobs ahead of 20k pending (fifo 4, priority 4, aging 46); fails at > 300 |
+
+| Planted bug | Caught by |
+|---|---|
+| Charge handler ignores the idempotency key | First version of the system test: **not caught** (the window between charge and step record is milliseconds; random kills missed it). Added `crash_after_charge` jobs that die exactly there: caught (81 charges for 70 jobs, 11 jobs charged twice) |
+| Recovery sweeper never recovers expired leases | system test (4 jobs never finish) |
+| Migration 0008 removed | claim-plan test (fifo: 424 pages, `jobs_pkey`) |
+| Single-statement completion also taken by workflow jobs | 3 workflow tests (children never released) |
+
+Coverage (unit + integration): 77.7% of statements overall; internal packages 79–98%. The `cmd/` binaries are covered by the system test, not by `-cover`.
+
+### Benchmarking: where the time goes
+`cmd/loadgen` drains pre-filled noop queues; `pg_stat_statements` (now loaded in compose) and the PostgreSQL container's cgroup CPU counter split the cost.
+
+| Finding | Evidence |
+|---|---|
+| PostgreSQL is the bottleneck | per job: PostgreSQL ~1.2 ms CPU, worker ~0.27 ms, API ~0. 2 cores / 1.2 ms ≈ the ~1,000 jobs/s plateau |
+| Slots help up to ~8 per worker, then plateau | 1 slot 465/s, 4: 802/s, 8: 1,012/s, 16: 998/s, 32: 823/s; 2 workers × 16: 1,091/s |
+| Each job is 2 statements | 2.06 commits and 2.00 row updates per job; claim 0.76 ms + complete 0.46 ms (aging policy) |
+| My first measurement was wrong | loadgen's own progress poll (`payload->>'run'`, full scan of 248k rows, 10×/s) cost ~0.75 ms PostgreSQL CPU per job. Fixed: poll through the status index, 4×/s |
+| Status changes are never HOT updates | `status` is indexed, so every transition writes a new entry in every index on it; dead entries pile up until vacuum. Visible as claim page reads growing within a run (29 → 228 pages) |
+
+### Scheduling policies compared (`pgbench`, claim + complete, 16 clients, 400k jobs, 3 interleaved runs)
+| Policy | jobs/s | Notes |
+|---|---|---|
+| priority | 2,207 / 2,149 / 2,139 | one index walk |
+| aging | 1,864 / 1,854 / 1,922 | ~13% slower: 10 probes and 10 row locks per claim, for starvation freedom |
+| fifo (before) | 849 / 190 / 77 | **collapsing**: see below |
+| fifo (with 0008) | 1,807 / 1,874 / 2,027 | on par with priority |
+| priority, claiming 8 per statement | 3,636 / 3,571 | ~1.7×; not adopted, see decisions |
+
+With `-priorities` (aging at 1 level/min, a 60 s backlog): p50 queue wait 5.9 s for priority 9, 61 s for priority 0: ordering is strict, and aging only reorders jobs that wait minutes, as configured.
+
+### Optimizations made
+| Change | Before → after |
+|---|---|
+| **FIFO claim index** (`migrations/0008`): partial index `(id) WHERE status = 'pending'`. The planner was serving `ORDER BY id` from the primary key and filtering status; FIFO finishes the oldest ids first, so each claim stepped over every finished job (61,878 rows, 30 ms) | pgbench 77 → ~1,900 jobs/s and stable; test case 424 → 4 pages. Rewriting the ORDER BY instead did not help (68–84/s) |
+| **Single-statement completion** for jobs outside workflows: one fenced UPDATE instead of BEGIN/UPDATE/COMMIT; workflow jobs and lost ownership fall through to the old transaction | alternating runs, medians: 1 slot 404 → 744 jobs/s (+84%), 16 slots 1,246 → 1,389 jobs/s (+11%); worker CPU per job −25–40% |
+
+### Acceptance criteria
+- [x] The guarantees hold across real process crashes and pauses, checked end to end (system test, 3+ clean runs; can fail, as the planted bugs show)
+- [x] Reproducible benchmark tool (`cmd/loadgen`) reporting throughput and latency percentiles from database timings
+- [x] Bottleneck identified with measurements (PostgreSQL CPU, per statement), not guessed
+- [x] Scheduling policies compared on performance (project brief: "Try different scheduling and compare performance")
+- [x] Optimizations chosen from measurements, each with before/after numbers and a test that fails if it is undone
+- [x] All 167 tests pass with `-race`
+
+### Design decisions
+- **Batched claiming measured, not built.** It nearly doubles database capacity in isolation, but a worker only has several free slots at once when jobs are very short; otherwise it must prefetch, holding leases on jobs that are not running yet (they wait, and other workers can't take them) and weakening priority order across workers. At ~1,000–1,400 jobs/s on 2 cores, the simpler design wins until a real workload needs more.
+- **Single-statement completion keeps the store interface unchanged.** The database decides (`workflow_id IS NULL`), so no caller can pass a wrong hint; the cost is one extra primary-key lookup for workflow jobs.
+- **Benchmarks on a dedicated database**, dropped afterwards; the dev database only received migration 0008.
+- **The system test drives real binaries**, not the packages in-process: it is the only test that covers `cmd/`, process restarts and signals as deployed.
+
+### Known limitations
+- The race detector covers the system test's own process, not the binaries it runs (built without `-race` to keep the run near production speed).
+- Absolute numbers are from a memory-starved 2-core VM; expect several times more on a dedicated machine. Relative comparisons were interleaved to cancel drift, but wall-clock runs here still vary widely.
+- Not optimized (measured or noted): batched claiming; poll jitter (polling is only a fallback with Redis); workflow completion (~2× standalone, Phase 9); dead index entries from non-HOT status updates (vacuum keeps up at these rates).
 
 ---
 

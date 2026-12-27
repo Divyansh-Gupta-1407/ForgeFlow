@@ -37,6 +37,7 @@ import (
 
 type options struct {
 	api, db     string
+	token       string
 	jobs        int
 	concurrency int
 	rate        float64
@@ -50,6 +51,7 @@ type options struct {
 func main() {
 	var o options
 	flag.StringVar(&o.api, "api", "http://localhost:8080", "API base URL")
+	flag.StringVar(&o.token, "token", os.Getenv("FORGEFLOW_API_TOKEN"), "API bearer token (default $FORGEFLOW_API_TOKEN)")
 	flag.StringVar(&o.db, "db", envOr("FORGEFLOW_DATABASE_URL", "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"),
 		"PostgreSQL URL, to read job timings (default $FORGEFLOW_DATABASE_URL)")
 	flag.IntVar(&o.jobs, "jobs", 5000, "jobs to submit")
@@ -148,7 +150,7 @@ func run(ctx context.Context, o options) error {
 					body["priority"] = rand.IntN(10)
 				}
 				t0 := time.Now()
-				err := submit(ctx, client, o.api, body)
+				err := submit(ctx, client, o.api, o.token, body)
 				d := time.Since(t0)
 				mu.Lock()
 				if err != nil && firstErr == nil {
@@ -253,13 +255,16 @@ func run(ctx context.Context, o options) error {
 	return nil
 }
 
-func submit(ctx context.Context, c *http.Client, api string, body any) error {
+func submit(ctx context.Context, c *http.Client, api, token string, body any) error {
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, api+"/jobs", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return err

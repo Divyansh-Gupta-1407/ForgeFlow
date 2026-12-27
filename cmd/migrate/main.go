@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"forgeflow/internal/buildinfo"
 	"forgeflow/internal/config"
 	"forgeflow/internal/storage"
 	"forgeflow/migrations"
@@ -31,7 +32,7 @@ func run() error {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})).
-		With("service", "migrate")
+		With("service", "migrate", "version", buildinfo.Version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

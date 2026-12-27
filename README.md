@@ -1,13 +1,53 @@
 # ForgeFlow
 
-Distributed workflow & job execution engine.
+A distributed job and workflow execution engine in Go, with PostgreSQL as the
+source of truth. Submit jobs or DAGs of jobs over HTTP; a fleet of workers
+claims and runs them, surviving crashes, pauses and duplicate requests.
+
+- **Atomic claiming** with `FOR UPDATE SKIP LOCKED`: a job is claimed by exactly one worker.
+- **Leases and fencing tokens**: a crashed worker's jobs are recovered; a paused one can't overwrite its successor.
+- **Retries** with exponential backoff and jitter, and a **dead-letter queue** with replay.
+- **At-least-once execution made safe**: idempotency keys on submission, recorded steps and stable keys for side effects.
+- **Workflows**: DAGs with parallel branches, failure propagation and resumable replay.
+- **Scheduling**: FIFO, priority, or priority with aging (no starvation).
+- **Redis coordination** (optional): instant wake-ups, one maintenance leader, fleet-wide rate limits.
+- **Observability**: Prometheus metrics, 11 tested alert rules, a Grafana dashboard.
+- **Tested under chaos**: a system test kills and freezes real worker processes and checks every guarantee.
+
+```
+clients ──HTTP──► api ──► PostgreSQL ◄── workers ×N (slots ×C)
+                   └──► Redis (wake-ups, leader, rate limits) ◄──┘
+           Prometheus ──► Grafana   (scrapes api and workers)
+```
+
+| Document | For |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | how it works and why: claiming, leases, fencing, retries, DAGs, coordination |
+| [docs/operations.md](docs/operations.md) | deploying, configuration, security, scaling, upgrades, runbook for every alert |
+| [docs/interview-guide.md](docs/interview-guide.md) | the design decisions as questions and answers, with evidence |
+| [PROGRESS.md](PROGRESS.md) | phase-by-phase log: acceptance criteria, experiments, measurements, limitations |
+
+## Quick start (everything in containers)
+
+Needs Docker with the Compose plugin.
+
+```bash
+docker compose -f docker/docker-compose.yml --profile app up -d --build
+curl -s localhost:8080/readyz                     # {"postgres":"ok","status":"ok"}
+curl -s -X POST localhost:8080/jobs -d '{"type":"sleep","payload":{"duration_ms":1000}}'
+curl -s 'localhost:8080/jobs?limit=5' | jq '.jobs[] | {id, type, status}'
+```
+
+Grafana's ForgeFlow dashboard: http://localhost:3000; Prometheus: http://localhost:9090.
+Scale with `--scale worker=5`; stop with `docker compose -f docker/docker-compose.yml --profile app down`.
+Production notes (API token, TLS, retention, grace periods) are in [docs/operations.md](docs/operations.md).
 
 ## Tech Stack
 
 - Programming Language: Go
 - Database: PostgreSQL (source of truth)
 - Coordination: Redis
-- Containerization: Docker
+- Containerization: Docker (one distroless image for every binary)
 - Metrics: Prometheus
 - Dashboard: Grafana
 
@@ -18,6 +58,7 @@ cmd/api/          HTTP API server binary
 cmd/worker/       Worker process binary
 cmd/migrate/      Applies database migrations
 cmd/loadgen/      Load generator: end-to-end throughput and latency
+cmd/probe/        Container health check (the image has no shell or curl)
 internal/jobs/    Job and workflow domain model, validation, DAG checks
 internal/worker/  Execution engine: worker pool, claim/execute/record loop
 internal/config/  Environment-based configuration
@@ -27,9 +68,13 @@ internal/scheduler/ Scheduling policy definitions (fifo, priority, aging)
 internal/recovery/ Sweeper that requeues jobs with expired leases
 internal/coord/   Redis coordination: wake-ups, leader election, rate limits
 internal/metrics/ Prometheus metrics: HTTP, worker events, queue state from PostgreSQL
+internal/buildinfo/ Build version, in logs and forgeflow_build_info
 migrations/       SQL schema migrations (from Phase 2)
 systemtest/       Whole-system test: real binaries, killed and frozen workers
 docker/           docker-compose, Prometheus config and alert rules, Grafana dashboard
+docs/             Architecture, operations runbook, interview guide
+Dockerfile        Multi-stage build: static binaries on distroless, non-root
+.github/workflows/ CI: vet, gofmt, tests with PostgreSQL and Redis, promtool, image build
 config/           Example configuration files
 ```
 
@@ -38,10 +83,11 @@ config/           Example configuration files
 - Go 1.27+
 - Docker with the Compose plugin
 
-## Running locally
+## Running locally (development: binaries on the host)
 
 ```bash
-# 1. Start PostgreSQL, Redis, Prometheus and Grafana
+# 1. Start PostgreSQL, Redis, Prometheus and Grafana (without --profile app:
+#    infrastructure only)
 docker compose -f docker/docker-compose.yml up -d
 
 # 2. Apply database migrations
@@ -62,6 +108,12 @@ curl -s localhost:8080/readyz   # {"postgres":"ok","status":"ok"}
 ```
 
 ## Job API
+
+If `FORGEFLOW_API_TOKEN` is set, every job, workflow and worker request needs
+`-H "Authorization: Bearer $FORGEFLOW_API_TOKEN"` (else 401); `/livez`,
+`/readyz` and `/metrics` stay open. With `FORGEFLOW_JOB_RETENTION` set,
+succeeded jobs are deleted that long after finishing (see
+[docs/operations.md](docs/operations.md)).
 
 ```bash
 # Submit a job -> 202 Accepted, Location: /jobs/{id}

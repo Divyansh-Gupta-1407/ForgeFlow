@@ -210,11 +210,13 @@ func TestPromotionWakesWorkers(t *testing.T) {
 type countingRecorder struct {
 	recovered          map[jobs.Status]int
 	promoted, deadWkrs int
+	deleted            int
 }
 
 func (r *countingRecorder) LeasesRecovered(o jobs.Status, n int) { r.recovered[o] += n }
 func (r *countingRecorder) RetriesPromoted(n int)                { r.promoted += n }
 func (r *countingRecorder) WorkersMarkedDead(n int)              { r.deadWkrs += n }
+func (r *countingRecorder) JobsDeleted(n int)                    { r.deleted += n }
 
 // Maintenance work is counted, split by what became of recovered jobs.
 func TestSweeperReportsMetrics(t *testing.T) {
@@ -228,5 +230,42 @@ func TestSweeperReportsMetrics(t *testing.T) {
 	}
 	if rec.promoted != 7 || rec.deadWkrs != 1 {
 		t.Errorf("promoted %d, workers marked dead %d; want 7 and 1", rec.promoted, rec.deadWkrs)
+	}
+}
+
+// fakePruner deletes from a pool of old jobs, at most limit per call.
+type fakePruner struct {
+	left  int
+	calls int
+	seen  time.Duration
+}
+
+func (p *fakePruner) DeleteFinished(_ context.Context, olderThan time.Duration, limit int) (int, error) {
+	p.calls++
+	p.seen = olderThan
+	n := min(p.left, limit)
+	p.left -= n
+	return n, nil
+}
+
+// Retention deletes in batches until nothing is left, and only when
+// configured and leading.
+func TestPruneOnce(t *testing.T) {
+	rec := &countingRecorder{recovered: map[jobs.Status]int{}}
+	p := &fakePruner{left: 2500}
+	s := New(&fakeStore{}, Config{Interval: time.Second, Retention: 72 * time.Hour, Pruner: p, Metrics: rec}, quiet)
+	if got := s.PruneOnce(context.Background()); got != 2500 {
+		t.Fatalf("deleted %d, want 2500", got)
+	}
+	if p.calls != 4 || p.seen != 72*time.Hour { // 1000 + 1000 + 500 + the empty batch that ends it
+		t.Errorf("calls %d olderThan %s, want 4 and 72h", p.calls, p.seen)
+	}
+	if rec.deleted != 2500 {
+		t.Errorf("metrics counted %d deleted, want 2500", rec.deleted)
+	}
+
+	off := &fakePruner{left: 10}
+	if n := New(&fakeStore{}, Config{Interval: time.Second, Pruner: off}, quiet).PruneOnce(context.Background()); n != 0 || off.calls != 0 {
+		t.Errorf("without retention: deleted %d in %d calls, want nothing", n, off.calls)
 	}
 }

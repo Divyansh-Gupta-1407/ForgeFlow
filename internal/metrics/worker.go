@@ -33,6 +33,7 @@ type Worker struct {
 	leasesRecovered *prometheus.CounterVec
 	retriesPromoted prometheus.Counter
 	workersDead     prometheus.Counter
+	jobsDeleted     prometheus.Counter
 }
 
 // NewWorker registers a worker process's metrics. slots is its concurrency;
@@ -89,6 +90,10 @@ func NewWorker(reg prometheus.Registerer, workerID string, slots int, isLeader f
 			Namespace: namespace, Name: "workers_marked_dead_total",
 			Help: "Workers marked dead in the registry by this process's sweeper (stopped heartbeating).",
 		}),
+		jobsDeleted: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "jobs_deleted_total",
+			Help: "Finished jobs deleted by retention (FORGEFLOW_JOB_RETENTION) in this process's sweeper.",
+		}),
 	}
 	slotsGauge := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: namespace, Name: "worker_slots",
@@ -102,7 +107,7 @@ func NewWorker(reg prometheus.Registerer, workerID string, slots int, isLeader f
 	})
 	info.Set(1)
 	reg.MustRegister(m.started, m.finished, m.execution, m.queueWait, m.busy, slotsGauge, info,
-		m.claimErrors, m.rateLimited, m.leasesRecovered, m.retriesPromoted, m.workersDead)
+		m.claimErrors, m.rateLimited, m.leasesRecovered, m.retriesPromoted, m.workersDead, m.jobsDeleted)
 	if isLeader != nil {
 		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "maintenance_leader",
@@ -165,3 +170,4 @@ func (m *Worker) LeasesRecovered(outcome jobs.Status, n int) {
 
 func (m *Worker) RetriesPromoted(n int)   { m.retriesPromoted.Add(float64(n)) }
 func (m *Worker) WorkersMarkedDead(n int) { m.workersDead.Add(float64(n)) }
+func (m *Worker) JobsDeleted(n int)       { m.jobsDeleted.Add(float64(n)) }

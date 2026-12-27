@@ -84,6 +84,27 @@ type Config struct {
 	// (Phase 10). The API serves /metrics on HTTPAddr instead. Each worker
 	// on one host needs its own port; "off" disables the listener.
 	WorkerMetricsAddr string
+
+	// APIToken, if set, is required as "Authorization: Bearer <token>" on
+	// the API's job, workflow and worker endpoints (Phase 12).
+	APIToken string
+
+	// JobRetention is how long succeeded jobs (and succeeded workflows,
+	// with all their jobs) are kept after finishing; the maintenance leader
+	// deletes older ones. 0 keeps them forever. Dead-lettered jobs are never
+	// deleted automatically: they wait for a person.
+	JobRetention time.Duration
+}
+
+// String hides secrets, so a Config can be logged.
+func (c Config) String() string {
+	safe := c
+	if safe.APIToken != "" {
+		safe.APIToken = "[set]"
+	}
+	safe.DatabaseURL = "[hidden]"
+	type plain Config // no String method: avoids recursion
+	return fmt.Sprintf("%+v", plain(safe))
 }
 
 const defaultDatabaseURL = "postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable"
@@ -176,6 +197,20 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(cfg.RateLimits) > 0 && cfg.RedisURL == "" {
 		// Silently ignoring configured limits would be worse than refusing.
 		errs = append(errs, errors.New("FORGEFLOW_RATE_LIMITS needs FORGEFLOW_REDIS_URL"))
+	}
+
+	cfg.APIToken = strings.TrimSpace(getenv("FORGEFLOW_API_TOKEN"))
+	if cfg.APIToken != "" && len(cfg.APIToken) < 16 {
+		errs = append(errs, errors.New("FORGEFLOW_API_TOKEN must be at least 16 characters (e.g. openssl rand -hex 32)"))
+	}
+
+	if v := strings.TrimSpace(getenv("FORGEFLOW_JOB_RETENTION")); v != "" && v != "0" {
+		var err error
+		if cfg.JobRetention, err = duration(getenv, "FORGEFLOW_JOB_RETENTION", 0); err != nil {
+			errs = append(errs, err)
+		} else if cfg.JobRetention < time.Hour {
+			errs = append(errs, fmt.Errorf("FORGEFLOW_JOB_RETENTION must be at least 1h (or 0 to keep jobs forever), got %s", cfg.JobRetention))
+		}
 	}
 
 	cfg.WorkerMetricsAddr = str(getenv, "FORGEFLOW_WORKER_METRICS_ADDR", ":9101")

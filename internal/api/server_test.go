@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -47,5 +48,53 @@ func TestHealthEndpoints(t *testing.T) {
 				t.Errorf("Content-Type = %q", rec.Header().Get("Content-Type"))
 			}
 		})
+	}
+}
+
+func TestAPITokenProtectsJobEndpointsOnly(t *testing.T) {
+	const token = "0123456789abcdef-secret"
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet, WithAPIToken(token),
+		WithMetrics(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }), nil))
+	tests := []struct {
+		name, method, path, auth string
+		want                     int
+	}{
+		{"no token", "GET", "/jobs", "", 401},
+		{"wrong token", "GET", "/jobs", "Bearer wrong-token-of-some-length", 401},
+		{"token without Bearer", "GET", "/jobs", token, 401},
+		{"right token", "GET", "/jobs", "Bearer " + token, 200},
+		{"submit without token", "POST", "/jobs", "", 401},
+		{"workflows without token", "GET", "/workflows", "", 401},
+		{"workers without token", "GET", "/workers", "", 401},
+		{"liveness stays open", "GET", "/livez", "", 200},
+		{"readiness stays open", "GET", "/readyz", "", 200},
+		{"metrics stay open", "GET", "/metrics", "", 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			if tt.auth != "" {
+				req.Header.Set("Authorization", tt.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d (%s)", rec.Code, tt.want, rec.Body.String())
+			}
+			if tt.want == 401 {
+				if rec.Header().Get("WWW-Authenticate") == "" || !strings.Contains(rec.Body.String(), `"unauthorized"`) {
+					t.Errorf("401 without WWW-Authenticate or error code: %v %s", rec.Header(), rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestNoTokenMeansOpenAPI(t *testing.T) {
+	h := NewHandler(fakePinger{}, newFakeStore(), quiet, WithAPIToken(""))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/jobs", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
+	"forgeflow/internal/buildinfo"
 	"forgeflow/internal/config"
 	"forgeflow/internal/coord"
 	"forgeflow/internal/metrics"
@@ -47,7 +48,7 @@ func run() error {
 		cfg.WorkerID = generateWorkerID()
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})).
-		With("service", "worker")
+		With("service", "worker", "version", buildinfo.Version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -141,6 +142,8 @@ func run() error {
 		Backoff:          cfg.RetryBackoff,
 		PromoteInterval:  cfg.RetryPromoteInterval,
 		Metrics:          wm,
+		Retention:        cfg.JobRetention, // 0: keep finished jobs forever
+		Pruner:           store,
 	}
 	if rdb != nil {
 		scfg.Leader, scfg.Notifier = elector, notifier

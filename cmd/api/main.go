@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"forgeflow/internal/api"
+	"forgeflow/internal/buildinfo"
 	"forgeflow/internal/config"
 	"forgeflow/internal/coord"
 	"forgeflow/internal/metrics"
@@ -34,7 +35,7 @@ func run() error {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})).
-		With("service", "api")
+		With("service", "api", "version", buildinfo.Version)
 
 	// ctx is cancelled on SIGINT (Ctrl+C) or SIGTERM (docker stop / Kubernetes).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,7 +56,13 @@ func run() error {
 	// API is the one process kind that exports it).
 	reg := metrics.NewRegistry()
 	reg.MustRegister(metrics.NewQueueCollector(store, log), metrics.NewPoolCollector(store))
-	opts := []api.Option{api.WithMetrics(metrics.Handler(reg), metrics.NewHTTP(reg).Wrap)}
+	opts := []api.Option{
+		api.WithMetrics(metrics.Handler(reg), metrics.NewHTTP(reg).Wrap),
+		api.WithAPIToken(cfg.APIToken),
+	}
+	if cfg.APIToken == "" {
+		log.Warn("FORGEFLOW_API_TOKEN not set: the job API accepts unauthenticated requests")
+	}
 
 	// Optional: announce new jobs over Redis so idle workers start them at
 	// once (Phase 8). Without it, workers find them by polling.

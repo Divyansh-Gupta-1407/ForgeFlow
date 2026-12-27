@@ -1,19 +1,45 @@
-# ForgeFlow local development infrastructure.
+# ForgeFlow on Docker Compose.
 #
 # PostgreSQL is the source of truth (Phase 1). Redis (Phase 8) only
 # coordinates: wake-ups, leader election, rate limits; losing all of its data
-# loses no job. Prometheus scrapes the API and workers, which run on the host
-# for now, and Grafana shows the ForgeFlow dashboard (Phase 10):
+# loses no job. Prometheus scrapes the API and workers, and Grafana shows the
+# ForgeFlow dashboard (Phase 10):
+#   http://localhost:8080  API (with the app profile)
 #   http://localhost:9090  Prometheus (targets: /targets, alerts: /alerts)
 #   http://localhost:3000  Grafana    (dashboard "ForgeFlow"; admin/admin)
 #
-# Usage (from the repository root):
-#   docker compose -f docker/docker-compose.yml up -d
+# Two ways to run it (from the repository root):
+#
+#   Infrastructure only, with the Go binaries on the host (development):
+#     docker compose -f docker/docker-compose.yml up -d
+#     go run ./cmd/migrate && go run ./cmd/api      # etc.
+#
+#   Everything in containers (Phase 12), 3 workers:
+#     docker compose -f docker/docker-compose.yml --profile app up -d --build
+#     docker compose -f docker/docker-compose.yml --profile app up -d --scale worker=5
+#
 #   docker compose -f docker/docker-compose.yml ps
-#   docker compose -f docker/docker-compose.yml down        # keep data
-#   docker compose -f docker/docker-compose.yml down -v     # wipe data
+#   docker compose -f docker/docker-compose.yml --profile app down     # keep data
+#   docker compose -f docker/docker-compose.yml --profile app down -v  # wipe data
+#
+# Use one mode at a time: both publish the API on localhost:8080.
 
 name: forgeflow
+
+# Shared by the ForgeFlow services: one image, configured only through
+# FORGEFLOW_* variables (12-factor), reaching the other services by name.
+x-forgeflow: &forgeflow
+  image: forgeflow:${FORGEFLOW_VERSION:-dev}
+  build:
+    context: ..
+    dockerfile: Dockerfile
+    args:
+      VERSION: ${FORGEFLOW_VERSION:-dev}
+  profiles: [app]
+  environment: &forgeflow-env
+    FORGEFLOW_DATABASE_URL: postgres://forgeflow:forgeflow@postgres:5432/forgeflow?sslmode=disable
+    FORGEFLOW_REDIS_URL: redis://redis:6379/0
+    FORGEFLOW_LOG_LEVEL: info
 
 services:
   postgres:
@@ -70,8 +96,8 @@ services:
       - promdata:/prometheus
     ports:
       - "127.0.0.1:9090:9090"
-    # The ForgeFlow binaries run on the host; this name reaches it from
-    # inside the container on Linux too.
+    # For binaries running on the host (development mode): this name
+    # reaches the host from inside the container, on Linux too.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -99,6 +125,77 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on:
       prometheus:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Applies pending migrations, then exits. The API and workers start only
+  # after it succeeded, so they never run against an older schema. Safe to
+  # run from several places at once (advisory lock).
+  migrate:
+    <<: *forgeflow
+    command: ["/usr/local/bin/migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *forgeflow
+    command: ["/usr/local/bin/api"]
+    environment:
+      <<: *forgeflow-env
+      FORGEFLOW_HTTP_ADDR: ":8080"
+      # Set in your shell (never commit it): FORGEFLOW_API_TOKEN=$(openssl rand -hex 32)
+      FORGEFLOW_API_TOKEN: ${FORGEFLOW_API_TOKEN:-}
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      # readyz checks PostgreSQL too: an API that cannot reach its database
+      # reports unhealthy instead of accepting requests it cannot serve.
+      test: ["CMD", "/usr/local/bin/probe", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    # Docker sends SIGTERM, waits this long, then SIGKILL. Must exceed
+    # FORGEFLOW_SHUTDOWN_TIMEOUT (15s), or in-flight requests are cut off.
+    stop_grace_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    <<: *forgeflow
+    command: ["/usr/local/bin/worker"]
+    environment:
+      <<: *forgeflow-env
+      # Each container has its own network namespace, so every replica can
+      # use the same metrics port; Prometheus finds them all through DNS.
+      FORGEFLOW_WORKER_METRICS_ADDR: ":9101"
+      # e.g. FORGEFLOW_JOB_RETENTION=168h; 0 keeps finished jobs forever.
+      FORGEFLOW_JOB_RETENTION: ${FORGEFLOW_JOB_RETENTION:-0}
+      # FORGEFLOW_WORKER_ID is left unset: hostname (the container id),
+      # pid and a random suffix, unique per container start.
+    deploy:
+      replicas: 3
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/probe", "http://127.0.0.1:9101/livez"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    # A worker stops claiming on SIGTERM and lets running jobs finish for up
+    # to FORGEFLOW_SHUTDOWN_TIMEOUT (15s), then releases the rest. Docker's
+    # default of 10s would SIGKILL it mid-drain, and its jobs would wait for
+    # their leases to expire instead of being released at once.
+    stop_grace_period: 25s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
         condition: service_healthy
     restart: unless-stopped
 

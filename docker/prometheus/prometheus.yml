@@ -1,9 +1,14 @@
-# Prometheus for local development (Phase 10).
+# Prometheus for ForgeFlow (Phases 10, 12).
 #
-# The ForgeFlow binaries run on the host (go run / ./bin/...), not in
-# compose, so targets are host.docker.internal (mapped to the host by
-# extra_hosts in docker-compose.yml). Phase 12 moves the binaries into
-# compose and these targets with them.
+# Each job finds its targets two ways, so both ways of running ForgeFlow
+# (see docker-compose.yml) are scraped under the same job name, which the
+# alert rules rely on:
+#   - containers (--profile app): Docker's DNS resolves a service name to
+#     every replica, so `docker compose up --scale worker=5` is picked up
+#     within one refresh, with no config change. When the app profile is not
+#     running, the name does not resolve and simply yields no targets.
+#   - binaries on the host: host.docker.internal (extra_hosts in compose).
+#     An unused host port shows as a down target.
 global:
   # 5s for quick feedback while developing; 15-30s is typical in production.
   scrape_interval: 5s
@@ -19,6 +24,11 @@ scrape_configs:
   # The API: HTTP metrics, its DB pool, and the queue's state (jobs by
   # status/type, oldest pending job, workflows), read from PostgreSQL.
   - job_name: forgeflow-api
+    dns_sd_configs:
+      - names: [api]
+        type: A
+        port: 8080
+        refresh_interval: 10s
     static_configs:
       - targets: ["host.docker.internal:8080"]
 
@@ -26,6 +36,11 @@ scrape_configs:
   # needs its own FORGEFLOW_WORKER_METRICS_ADDR; these are the ports the
   # README uses (:9101, :9102, :9103). An unused port shows as a down target.
   - job_name: forgeflow-worker
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 9101
+        refresh_interval: 10s
     static_configs:
       - targets:
           - host.docker.internal:9101

@@ -211,3 +211,37 @@ func TestCoordinationConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAPITokenAndRetention(t *testing.T) {
+	cfg, err := Load(env(map[string]string{
+		"FORGEFLOW_API_TOKEN":     "0123456789abcdef",
+		"FORGEFLOW_JOB_RETENTION": "168h",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.APIToken != "0123456789abcdef" || cfg.JobRetention != 168*time.Hour {
+		t.Errorf("got token %q retention %s", cfg.APIToken, cfg.JobRetention)
+	}
+	if s := cfg.String(); strings.Contains(s, "0123456789abcdef") || strings.Contains(s, "forgeflow:forgeflow@") {
+		t.Errorf("String() leaks a secret: %s", s)
+	}
+
+	def, err := Load(env(nil))
+	if err != nil || def.APIToken != "" || def.JobRetention != 0 {
+		t.Errorf("defaults: token %q retention %s err %v, want none, 0 (keep forever)", def.APIToken, def.JobRetention, err)
+	}
+	if zero, err := Load(env(map[string]string{"FORGEFLOW_JOB_RETENTION": "0"})); err != nil || zero.JobRetention != 0 {
+		t.Errorf("retention 0: %s %v", zero.JobRetention, err)
+	}
+
+	for name, m := range map[string]map[string]string{
+		"short token":         {"FORGEFLOW_API_TOKEN": "short"},
+		"retention too short": {"FORGEFLOW_JOB_RETENTION": "10m"},
+		"retention garbage":   {"FORGEFLOW_JOB_RETENTION": "a week"},
+	} {
+		if _, err := Load(env(m)); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}

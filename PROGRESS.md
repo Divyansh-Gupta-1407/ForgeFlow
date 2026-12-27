@@ -15,7 +15,7 @@
 | 9. DAG-Based Workflow Orchestration | ✅ Complete (2026-12-27) |
 | 10. Monitoring & Observability | ✅ Complete (2026-12-27) |
 | 11. Testing, Benchmarking & Optimization | ✅ Complete (2026-12-27) |
-| 12. Containerization, Deployment & Documentation | Not started; waiting for explicit go-ahead |
+| 12. Containerization, Deployment & Documentation | ✅ Complete (2026-12-27) |
 
 ## How to run the tests
 
@@ -27,8 +27,64 @@ FORGEFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
   go test -race ./...
 ```
 Without `FORGEFLOW_TEST_DATABASE_URL` / `FORGEFLOW_TEST_REDIS_URL`, the PostgreSQL / Redis integration tests are skipped.
-Test count at end of Phase 11: 167 top-level tests (all pass with `-race`; `-short` skips the ~80 s system test), plus 5 promtool alert-rule test groups (`docker/prometheus/rules_test.yml`, see README) and `BenchmarkClaimDecision`:
+Test count at end of Phase 12: 174 top-level tests (all pass with `-race`; `-short` skips the ~80 s system test), plus 5 promtool alert-rule test groups (`docker/prometheus/rules_test.yml`, see README) and `BenchmarkClaimDecision`:
 `go test -run '^$' -bench BenchmarkClaimDecision -benchtime 50x ./internal/storage` (takes ~2 min; needs the test DB URL).
+
+---
+
+## Phase 12: Containerization, Deployment & Documentation ✅
+
+### What ships
+| Piece | Where | Notes |
+|---|---|---|
+| Image | `Dockerfile`, `.dockerignore` | multi-stage; static binaries (`api`, `worker`, `migrate`, `loadgen`, `probe`) on `distroless/static:nonroot`; 93 MB; version from `--build-arg VERSION` |
+| Health check binary | `cmd/probe` | the image has no shell or curl; `probe <url>` exits 0 on 2xx |
+| Build version | `internal/buildinfo` | in every log line (`"version"`) and `forgeflow_build_info{version}` (dashboard: processes by version) |
+| Full stack in compose | `docker/docker-compose.yml`, profile `app` | `migrate` (one-shot) → `api` + 3 `worker` replicas, health-checked, stop grace periods 20 s / 25 s; infrastructure-only mode unchanged |
+| Service discovery | `docker/prometheus/prometheus.yml` | `dns_sd_configs` on the service names, alongside the host targets, same job names |
+| API authentication | `FORGEFLOW_API_TOKEN` | bearer token on job, workflow and worker endpoints; constant-time compare of SHA-256 digests; probes and `/metrics` open |
+| Retention | `FORGEFLOW_JOB_RETENTION`, `storage/retention.go`, migrations 0009/0010 | the maintenance leader deletes succeeded jobs and succeeded workflows (cascade) past retention, 1,000 per statement; dead letters kept; `forgeflow_jobs_deleted_total` |
+| Non-blocking index builds | migration runner | `-- forgeflow:no-transaction` first line: one statement, run outside a transaction (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`) |
+| CI | `.github/workflows/ci.yml` | gofmt, vet, `go test -race` with PostgreSQL and Redis services, promtool, compose config, image build and smoke test. **Not run yet** (no remote); its smoke-test commands were run locally against the image |
+| Documentation | `docs/architecture.md`, `docs/operations.md`, `docs/interview-guide.md`, README | design and reasons; deploy, configure, secure, scale, upgrade, runbook per alert, orchestrator mapping; questions and answers with evidence |
+
+### Evidence
+| Check | Result |
+|---|---|
+| `docker compose --profile app up -d --build` | migrate exited 0 (applied 0009, 0010), API and 3 workers healthy |
+| Prometheus discovery | 1 API and 3 worker containers found through DNS, all up; after `--scale worker=5` the new ones appear, after scaling down they go |
+| Scale 5 → 2 under load (300 jobs of 2 s at 25/s) | the 3 removed workers each logged "no longer claiming", "all jobs finished", "stopped cleanly"; 300/300 succeeded, 0 jobs with more than one attempt, 0 failures |
+| Steady load while scaling 3 → 5 → 2 (300 × 0.5 s) | 300/300 succeeded |
+| API token in the container | no token 401, right token 200, `/readyz` and `/metrics` 200; loadgen with `-token`: 50/50 |
+| Image | runs as `nonroot:nonroot`; `probe` and a worker config error behave as the CI smoke test expects |
+| Concurrent migrations with a CONCURRENTLY migration | **deadlock** at first (see design decisions); fixed; `TestMigrateConcurrently` 3/3 |
+| Retention (`TestDeleteFinished`) | deletes old succeeded jobs and succeeded workflows with their edges and steps; keeps recent successes, dead letters, live jobs, failed workflows; frees idempotency keys |
+
+### Acceptance criteria
+- [x] One container image for every binary, minimal and non-root
+- [x] The whole system starts with one command, in dependency order, with health checks
+- [x] Horizontal scaling of workers without configuration changes, including monitoring
+- [x] Deploys don't interrupt or lose work (graceful drain verified while scaling down under load)
+- [x] Items deferred to Phase 12 addressed: API authentication, service discovery, job retention, non-blocking index builds
+- [x] Documentation: architecture, operations runbook, design defense, quick start
+- [x] All tests pass with `-race`
+
+### Design decisions
+- **One image, role chosen by command**: what runs in CI is what deploys; no per-binary build drift.
+- **Distroless static over Alpine**: no shell or package manager to patch or abuse; health checks via a 40-line Go probe.
+- **`migrate` as a separate one-shot step**, not run by every API at startup: one place where schema changes happen, and API/workers start only after it succeeded.
+- **Stop grace periods longer than the shutdown timeout**: Docker's 10 s default would SIGKILL a draining worker, turning a release into a lease expiry and a counted failure.
+- **Migrators poll for the advisory lock.** A migrator blocked in `pg_advisory_lock` holds an open transaction, which `CREATE INDEX CONCURRENTLY` waits for while it holds the lock: PostgreSQL reported the deadlock in `TestMigrateConcurrently`. Polling `pg_try_advisory_lock` leaves no transaction open between attempts.
+- **Retention deletes only success.** Dead letters are work someone still has to look at. Deleting releases idempotency keys: documented, and a key reused after retention creates a new job.
+- **Probes and `/metrics` unauthenticated**: orchestrators and Prometheus must reach them; they reveal counts, not job data; network placement protects them (operations.md).
+- **No Kubernetes manifests**: they could not be tested here; operations.md maps each compose setting to its orchestrator equivalent instead.
+
+### Known limitations
+- The CI workflow has never run on GitHub.
+- Single-host compose only; no Kubernetes manifests, no Redis Sentinel/Cluster configuration.
+- No TLS termination in the stack; credentials in the compose file are development defaults.
+- A single shared token, not per-client credentials or scopes.
+- Retention of dead letters is manual.
 
 ---
 

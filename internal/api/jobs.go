@@ -47,6 +47,7 @@ type jobHandlers struct {
 	store    JobStore
 	log      *slog.Logger
 	notifier Notifier // optional
+	apiToken string   // optional (WithAPIToken)
 
 	// optional (WithMetrics)
 	metricsHandler http.Handler

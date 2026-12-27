@@ -1,0 +1,74 @@
+# Continuous integration: the same checks as PROGRESS.md's "How to run the
+# tests", on every push and pull request. Written in Phase 12; it has not run
+# yet (the repository has no remote), so treat its first run as its test.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: forgeflow
+          POSTGRES_PASSWORD: forgeflow
+          POSTGRES_DB: forgeflow
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U forgeflow -d forgeflow"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      FORGEFLOW_TEST_DATABASE_URL: postgres://forgeflow:forgeflow@localhost:5432/forgeflow?sslmode=disable
+      FORGEFLOW_TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      # Unit, PostgreSQL and Redis integration tests, and the system test
+      # (real binaries, killed workers), with the race detector.
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  monitoring-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool check and alert-rule tests
+        run: |
+          docker run --rm -v "$PWD/docker/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+            prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/docker/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+            prom/prometheus:v3.5.0 test rules /etc/prometheus/rules_test.yml
+      - name: compose file is valid
+        run: docker compose -f docker/docker-compose.yml --profile app config -q
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: docker build -t forgeflow:ci --build-arg VERSION="${GITHUB_SHA::12}" .
+      - name: smoke test (binaries run on the distroless image)
+        run: |
+          docker run --rm forgeflow:ci /usr/local/bin/probe 2>&1 | grep -q usage
+          docker run --rm -e FORGEFLOW_WORKER_CONCURRENCY=0 forgeflow:ci /usr/local/bin/worker 2>&1 | grep -q FORGEFLOW_WORKER_CONCURRENCY

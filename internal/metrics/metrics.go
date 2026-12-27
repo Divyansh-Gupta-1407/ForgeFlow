@@ -27,6 +27,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"forgeflow/internal/buildinfo"
 )
 
 const namespace = "forgeflow"
@@ -40,6 +42,12 @@ func NewRegistry() *prometheus.Registry {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		// Which build each instance runs: during a rolling deploy, two do.
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name:        "forgeflow_build_info",
+			Help:        "Always 1; the version label says which ForgeFlow build this process runs.",
+			ConstLabels: prometheus.Labels{"version": buildinfo.Version},
+		}, func() float64 { return 1 }),
 	)
 	return reg
 }

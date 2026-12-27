@@ -1,0 +1,14 @@
+# Only what the build needs goes to the Docker daemon: smaller, faster
+# context, and no local secrets or build output baked into an image.
+.git
+bin/
+config/forgeflow.env
+*.env
+docker/
+**/*.out
+**/*.test
+**/*.prof
+.vscode/
+.idea/
+master_prompt.md
+project_idea.md

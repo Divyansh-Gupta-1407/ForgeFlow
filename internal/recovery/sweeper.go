@@ -4,7 +4,9 @@
 //   - lease recovery: jobs whose worker stopped renewing their lease
 //     (crashed, hung, partitioned, paused) are retried or dead-lettered;
 //   - retry promotion: 'retrying' jobs whose backoff has elapsed become
-//     'pending' (claimable) again.
+//     'pending' (claimable) again;
+//   - retention (optional, Phase 12): succeeded jobs and workflows older
+//     than the retention period are deleted.
 //
 // Every worker process runs a Sweeper. Correctness never needed a leader:
 // each recovery is one atomic, SKIP LOCKED update in PostgreSQL, so
@@ -33,6 +35,12 @@ type Store interface {
 	MarkDeadWorkers(ctx context.Context, staleAfter time.Duration) ([]string, error)
 }
 
+// Pruner deletes finished work past its retention period.
+// *storage.JobStore implements it.
+type Pruner interface {
+	DeleteFinished(ctx context.Context, olderThan time.Duration, limit int) (int, error)
+}
+
 // Leader reports whether this process should run maintenance now.
 // *coord.Elector implements it.
 type Leader interface{ IsLeader() bool }
@@ -51,6 +59,8 @@ type Recorder interface {
 	LeasesRecovered(outcome jobs.Status, n int)
 	RetriesPromoted(n int)
 	WorkersMarkedDead(n int)
+	// JobsDeleted: n finished jobs were deleted by retention.
+	JobsDeleted(n int)
 }
 
 type Config struct {
@@ -78,6 +88,12 @@ type Config struct {
 	Notifier Notifier
 	// Metrics, if set, counts recoveries, promotions and dead workers.
 	Metrics Recorder
+
+	// Retention > 0 with a Pruner deletes succeeded jobs and workflows
+	// that finished longer ago, every PruneInterval (default 1m).
+	Retention     time.Duration
+	Pruner        Pruner
+	PruneInterval time.Duration
 }
 
 type Sweeper struct {
@@ -93,6 +109,9 @@ func New(store Store, cfg Config, log *slog.Logger) *Sweeper {
 	if cfg.PromoteInterval <= 0 {
 		cfg.PromoteInterval = time.Second
 	}
+	if cfg.PruneInterval <= 0 {
+		cfg.PruneInterval = time.Minute
+	}
 	return &Sweeper{store: store, cfg: cfg, log: log.With("component", "recovery")}
 }
 
@@ -104,6 +123,12 @@ func (s *Sweeper) Run(ctx context.Context) {
 	defer sweep.Stop()
 	promote := time.NewTicker(s.cfg.PromoteInterval)
 	defer promote.Stop()
+	var prune <-chan time.Time // nil (never fires) without retention
+	if s.pruning() {
+		t := time.NewTicker(s.cfg.PruneInterval)
+		defer t.Stop()
+		prune = t.C
+	}
 	if s.leading() {
 		s.SweepOnce(ctx)
 		s.PromoteOnce(ctx)
@@ -120,8 +145,45 @@ func (s *Sweeper) Run(ctx context.Context) {
 			if s.leading() {
 				s.PromoteOnce(ctx)
 			}
+		case <-prune:
+			if s.leading() {
+				s.PruneOnce(ctx)
+			}
 		}
 	}
+}
+
+func (s *Sweeper) pruning() bool { return s.cfg.Retention > 0 && s.cfg.Pruner != nil }
+
+// pruneBatch bounds one delete statement. Larger than BatchSize: deleting
+// history is cheap per row, and there may be a lot of it the first time.
+const pruneBatch = 1000
+
+// PruneOnce deletes everything past retention, one batch per statement, and
+// returns how many jobs it deleted. A no-op without retention.
+func (s *Sweeper) PruneOnce(ctx context.Context) int {
+	if !s.pruning() {
+		return 0
+	}
+	total := 0
+	for ctx.Err() == nil {
+		n, err := s.cfg.Pruner.DeleteFinished(ctx, s.cfg.Retention, pruneBatch)
+		total += n
+		if err != nil {
+			s.log.Error("retention: deleting old jobs failed", "err", err)
+			break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if total > 0 {
+		s.log.Info("retention: deleted finished jobs", "jobs", total, "older_than", s.cfg.Retention.String())
+		if s.cfg.Metrics != nil {
+			s.cfg.Metrics.JobsDeleted(total)
+		}
+	}
+	return total
 }
 
 func (s *Sweeper) leading() bool { return s.cfg.Leader == nil || s.cfg.Leader.IsLeader() }

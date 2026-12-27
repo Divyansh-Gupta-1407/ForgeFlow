@@ -18,3 +18,8 @@ config/forgeflow.env
 
 # Master prompt
 master_prompt.md
+
+# Personal documents (project guide, demo script, resume notes)
+/project_guide.md
+/demo.md
+/resume.md
